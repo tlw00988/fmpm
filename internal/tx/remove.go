@@ -25,6 +25,9 @@ type RemoveOptions struct {
 	// Purge deletes prevent_file/config files and the residual package record.
 	Purge    bool
 	Progress func(step, total int, label string)
+	// SkipLock is set by callers that already hold the package write lock for
+	// the whole command. Nested transaction-level locking would deadlock.
+	SkipLock bool
 }
 
 type removeItem struct {
@@ -53,11 +56,13 @@ func (e *Engine) RemovePackagesWithOptions(targets []RemoveTarget, opts RemoveOp
 	if len(targets) == 0 {
 		return nil
 	}
-	lock, err := AcquireLock(e.Cfg.LockPath())
-	if err != nil {
-		return err
+	if !opts.SkipLock {
+		lock, err := AcquireLock(e.Cfg.LockPath())
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
 	}
-	defer lock.Release()
 
 	removingSet := make(map[string]bool)
 	for _, t := range targets {
@@ -213,7 +218,7 @@ func (e *Engine) RemovePackagesWithOptions(targets []RemoveTarget, opts RemoveOp
 		})
 	}
 
-	err = e.DB.Tx(func(tx *sql.Tx) error {
+	err := e.DB.Tx(func(tx *sql.Tx) error {
 		for _, item := range list {
 			if item.residual {
 				if _, err := tx.Exec(`UPDATE packages SET status = 'config-files' WHERE name = ? AND arch = ?`, item.pkg.Name, item.pkg.Arch); err != nil {

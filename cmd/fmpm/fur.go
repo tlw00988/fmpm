@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/flmpst/fmpm/internal/config"
 	"github.com/flmpst/fmpm/internal/tx"
 )
 
@@ -24,6 +25,19 @@ func installFURTargets(rootDir string, args []string, opts tx.InstallOptions) in
 		fmt.Fprintln(os.Stderr, "error: pkgbuilder not found in PATH (required for fur/<pkg> builds)")
 		return 1
 	}
+
+	cfg, err := config.Load(rootDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	release, err := acquireWriteLock(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer release()
+	opts.SkipLock = true
 
 	furCacheDir := os.Getenv("FMPM_FUR_DIR")
 	if furCacheDir == "" {

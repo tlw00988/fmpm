@@ -366,6 +366,13 @@ func executeSolverPlan(
 		}
 	}()
 
+	release, err := acquireWriteLock(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer release()
+
 	// Download & install/upgrade packages first (or remove if pure removal)
 	if len(installs) > 0 {
 		repoMap := make(map[string]config.RepoConfig)
@@ -425,6 +432,7 @@ func executeSolverPlan(
 				Manual:     isManual,
 				Repository: rec.Repository,
 				Progress:   progressFn,
+				SkipLock:   true,
 			})
 			bar.Done()
 			if err != nil {
@@ -440,7 +448,7 @@ func executeSolverPlan(
 	if len(removes) > 0 {
 		protect()
 		bar, progressFn := newTxProgress("删除软件包")
-		err := eng.RemovePackagesWithOptions(removes, tx.RemoveOptions{Progress: progressFn})
+		err := eng.RemovePackagesWithOptions(removes, tx.RemoveOptions{Progress: progressFn, SkipLock: true})
 		bar.Done()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "remove failed: %v\n", err)

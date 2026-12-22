@@ -139,6 +139,12 @@ func cmdDownload(rootDir string, args []string) int {
 		return 1
 	}
 	defer database.Close()
+	release, err := acquireWriteLock(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer release()
 
 	var targets []libsolver.Target
 	for _, raw := range fs.Args() {
@@ -280,6 +286,12 @@ func cmdReinstall(rootDir string, args []string) int {
 		fmt.Println("Aborted.")
 		return 0
 	}
+	release, err := acquireWriteLock(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer release()
 	records := make([]solverbridge.RemoteRecord, 0, len(items))
 	for _, item := range items {
 		records = append(records, item.rec)
@@ -298,6 +310,7 @@ func cmdReinstall(rootDir string, args []string) int {
 			Manual:     items[i].manual,
 			Repository: items[i].rec.Repo,
 			Progress:   progressFn,
+			SkipLock:   true,
 		})
 		bar.Done()
 		if err != nil {
@@ -321,6 +334,12 @@ func cmdClean(rootDir string, args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
+	release, err := acquireWriteLock(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer release()
 	removed := 0
 	for _, dir := range []string{filepath.Join(cfg.CacheDir, "packages"), filepath.Join(cfg.CacheDir, "install_tmp")} {
 		entries, err := os.ReadDir(dir)
@@ -634,6 +653,12 @@ func cmdPurge(rootDir string, args []string) int {
 	}
 	unblock := tx.BlockInterrupts()
 	defer unblock()
+	release, err := acquireWriteLock(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer release()
 	eng := tx.NewEngine(cfg, database)
 	var installed []tx.RemoveTarget
 	for _, t := range targets {
@@ -652,7 +677,7 @@ func cmdPurge(rootDir string, args []string) int {
 	// the residual files and record.
 	if len(installed) > 0 {
 		bar, progressFn := newTxProgress("卸载软件包")
-		err := eng.RemovePackagesWithOptions(installed, tx.RemoveOptions{Progress: progressFn})
+		err := eng.RemovePackagesWithOptions(installed, tx.RemoveOptions{Progress: progressFn, SkipLock: true})
 		bar.Done()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "remove failed: %v\n", err)
@@ -672,7 +697,7 @@ func cmdPurge(rootDir string, args []string) int {
 	}
 	if len(residual) > 0 {
 		bar, progressFn := newTxProgress("清除配置残留")
-		err := eng.RemovePackagesWithOptions(residual, tx.RemoveOptions{Purge: true, Progress: progressFn})
+		err := eng.RemovePackagesWithOptions(residual, tx.RemoveOptions{Purge: true, Progress: progressFn, SkipLock: true})
 		bar.Done()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "purge failed: %v\n", err)

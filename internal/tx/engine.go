@@ -28,6 +28,9 @@ type InstallOptions struct {
 	Manual     bool
 	Repository string
 	Progress   func(step, total int, label string)
+	// SkipLock is set by callers that already hold the package write lock for
+	// the whole command. Nested transaction-level locking would deadlock.
+	SkipLock bool
 }
 
 func reportProgress(p func(int, int, string), step, total int, label string) {
@@ -66,11 +69,13 @@ func NewEngine(cfg *config.Config, database *db.DB) *Engine {
 func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (notices []string, err error) {
 	unblock := blockInterrupts()
 	defer unblock()
-	lock, err := AcquireLock(e.Cfg.LockPath())
-	if err != nil {
-		return nil, err
+	if !opts.SkipLock {
+		lock, err := AcquireLock(e.Cfg.LockPath())
+		if err != nil {
+			return nil, err
+		}
+		defer lock.Release()
 	}
-	defer lock.Release()
 
 	// Phase 1 & 2: Read & Verify all packages before touching rootfs
 	infos := make([]*flp.PackageInfo, 0, len(paths))

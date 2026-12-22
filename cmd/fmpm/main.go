@@ -332,12 +332,18 @@ func cmdPin(rootDir string, args []string, pinned bool) int {
 		arch = name[i+1:]
 		name = name[:i]
 	}
-	_, database, err := openEnv(rootDir)
+	cfg, database, err := openEnv(rootDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 	defer database.Close()
+	release, err := acquireWriteLock(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer release()
 
 	if err := database.SetPinned(name, arch, pinned); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -358,6 +364,12 @@ func cmdUpdate(rootDir string) int {
 		return 1
 	}
 	defer database.Close()
+	release, err := acquireWriteLock(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer release()
 
 	repos, err := cfg.LoadRepos()
 	if err != nil {
@@ -415,6 +427,12 @@ func cmdTriggers(rootDir string, args []string) int {
 		}
 		return 0
 	}
+	release, err := acquireWriteLock(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer release()
 
 	all, _ := triggers.LoadAll(cfg.TriggersDir())
 	byName := make(map[string]triggers.Trigger, len(all))
@@ -452,6 +470,12 @@ func cmdTriggerRun(rootDir string, args []string) int {
 		return 1
 	}
 	defer database.Close()
+	release, err := acquireWriteLock(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer release()
 
 	if err := tx.RunNamedTriggers(cfg, database, fs.Args()); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)

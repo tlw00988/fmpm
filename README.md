@@ -4,7 +4,7 @@
 
 ## 核心特性
 - **SQLite WAL 单表**：`packages.db` 只保存已安装软件包基本信息和状态（`installed` / `config-files`）；文件清单、钩子、受保护列表存入 `/var/lib/fmpm/info/`，事务历史写入 `history.log`。
-- **6 阶段原子事务**：`flock` 互斥锁 + 同目录暂存 `.fmpm-new.<txid>` + 原子 `rename` + `journal.json` 崩溃恢复。
+- **6 阶段原子事务**：`flock` 互斥锁 + 同目录暂存 `.fmpm-new.<txid>` + 原子 `rename` + `journal.json` 崩溃恢复。所有写命令（安装、删除、升级、更新索引等）全程持有同一把写锁，第二个写命令会阻塞等待；查询命令不加锁。
 - **v1 `.flp`**：`package.json` + `data.tar.{zst,xz,bz2,gz}` + 8 个生命周期钩子 + `trigger` 触发器脚本 + `prevent_file`。
 - **v1 仓库**：`/etc/fmpm/sources.list` + 根目录 `metadata`（JSON + OpenPGP 签名）+ `packages/<源>/<架构>/Packages.xz`，按 metadata 中的 SHA-256 增量下载。
 - **文件级审计**：`history.log` 记录每个事务以及被释放、删除或保留的文件路径、动作、状态和 SHA-256。

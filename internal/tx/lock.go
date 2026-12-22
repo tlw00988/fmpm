@@ -7,7 +7,9 @@ import (
 	"syscall"
 )
 
-// FileLock wraps a POSIX flock(2) exclusive lock; the kernel automatically releases it if the process crashes.
+// FileLock wraps a POSIX flock(2) exclusive lock. Acquisition blocks until any
+// other writer releases the lock; the kernel also releases it if the process
+// crashes.
 type FileLock struct {
 	file *os.File
 }
@@ -20,9 +22,15 @@ func AcquireLock(lockPath string) (*FileLock, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
 		f.Close()
-		return nil, fmt.Errorf("another fmpm transaction is already running (%s)", lockPath)
+		return nil, fmt.Errorf("acquire lock %s: %w", lockPath, err)
 	}
 	return &FileLock{file: f}, nil
 }
