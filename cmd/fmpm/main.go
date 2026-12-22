@@ -87,6 +87,8 @@ func main() {
 		os.Exit(cmdRecovery(rootDir))
 	case "triggers":
 		os.Exit(cmdTriggers(rootDir, rest))
+	case "trigger-run":
+		os.Exit(cmdTriggerRun(rootDir, rest))
 	case "history":
 		os.Exit(cmdHistory(rootDir))
 	case "version", "-v", "--version":
@@ -127,6 +129,7 @@ Commands:
   update, ref         Sync enabled v1 repositories (Packages.xz + OpenPGP)
   recovery            Recover from an interrupted transaction journal
   triggers            List or run pending system path triggers
+  trigger-run         Manually run package trigger hooks by trigger name
   history             Show transaction history
   version             Show version
 `, i18n.T("app.banner", version))
@@ -430,6 +433,29 @@ func cmdTriggers(rootDir string, args []string) int {
 		} else if !skipped {
 			_ = pkgfs.ClearPendingTrigger(cfg, name)
 		}
+	}
+	return 0
+}
+
+func cmdTriggerRun(rootDir string, args []string) int {
+	fs := flag.NewFlagSet("trigger-run", flag.ExitOnError)
+	rootFlag := fs.String("root", rootDir, "Target root directory (empty-root / chroot support)")
+	_ = fs.Parse(args)
+	if fs.NArg() < 1 {
+		fmt.Fprintln(os.Stderr, "usage: fmpm trigger-run [--root <dir>] <trigger>...")
+		return 1
+	}
+
+	cfg, database, err := openEnv(*rootFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer database.Close()
+
+	if err := tx.RunNamedTriggers(cfg, database, fs.Args()); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
 	}
 	return 0
 }

@@ -293,17 +293,35 @@ func ReadHooks(cfg *config.Config, name, arch string) (map[string]string, error)
 	return hooks, nil
 }
 
-// FindFileOwners scans all .list files and returns packages owning absPath.
-func FindFileOwners(cfg *config.Config, path string) ([]db.FileOwner, error) {
-	target := relPath(path)
+// FileOwnerLookup maps absolute logical file paths to their owning packages.
+type FileOwnerLookup map[string][]db.FileOwner
+
+// Owners returns the packages owning path.
+func (l FileOwnerLookup) Owners(path string) []db.FileOwner {
+	return l[absPath(path)]
+}
+
+// FindFileOwnersBatch scans every .list file once and returns owners for the
+// requested paths. It avoids the O(files x installed_packages) rescans that
+// calling FindFileOwners per file would cause.
+func FindFileOwnersBatch(cfg *config.Config, paths []string) (FileOwnerLookup, error) {
+	wanted := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		if rel := relPath(absPath(p)); rel != "" && rel != "." {
+			wanted[rel] = true
+		}
+	}
+	out := make(FileOwnerLookup)
+	if len(wanted) == 0 {
+		return out, nil
+	}
 	entries, err := os.ReadDir(cfg.InfoDir())
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return out, nil
 		}
 		return nil, err
 	}
-	var out []db.FileOwner
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".list") {
 			continue
@@ -318,13 +336,24 @@ func FindFileOwners(cfg *config.Config, path string) ([]db.FileOwner, error) {
 			return nil, err
 		}
 		for _, line := range lines {
-			if relPath(line) == target {
-				out = append(out, db.FileOwner{PkgName: name, PkgArch: arch})
-				break
+			rel := relPath(line)
+			if !wanted[rel] {
+				continue
 			}
+			key := absPath(rel)
+			out[key] = append(out[key], db.FileOwner{PkgName: name, PkgArch: arch})
 		}
 	}
 	return out, nil
+}
+
+// FindFileOwners scans all .list files and returns packages owning absPath.
+func FindFileOwners(cfg *config.Config, path string) ([]db.FileOwner, error) {
+	lookup, err := FindFileOwnersBatch(cfg, []string{path})
+	if err != nil {
+		return nil, err
+	}
+	return lookup.Owners(path), nil
 }
 
 // DirRefCount returns the number of package .list files containing path.

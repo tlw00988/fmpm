@@ -80,6 +80,7 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (noti
 		infos = append(infos, info)
 	}
 	reportProgress(opts.Progress, 1, 5, "读取与校验")
+	reportProgress(opts.Progress, 2, 5, "检查冲突")
 
 	if err := e.verifyConflicts(infos, opts.Overwrite); err != nil {
 		return nil, err
@@ -89,7 +90,6 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (noti
 			return nil, err
 		}
 	}
-	reportProgress(opts.Progress, 2, 5, "检查冲突")
 
 	txID := fmt.Sprintf("tx-%x", time.Now().UnixNano())
 	journal := &Journal{
@@ -115,6 +115,8 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (noti
 		return nil, nil
 	}
 
+	reportProgress(opts.Progress, 3, 5, "释放文件")
+
 	// Phase 3: Same-directory staging (.fmpm-new.<txid>) per package — zero EXDEV, zero cross-package contamination
 	var touchedPaths []string
 	var staleFiles []FileAudit
@@ -122,12 +124,34 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (noti
 	var postHooks []struct{ pkg, hook, script string }
 	var audits []FileAudit
 
+	oldPkgs := make([]*db.InstalledPackage, len(infos))
+	oldFilesMaps := make([]map[string]db.FileRecord, len(infos))
+	var oldPaths []string
 	for idx, info := range infos {
 		oldPkg, err := e.DB.GetPackage(info.Meta.Name, info.Meta.Arch)
 		if err != nil {
 			e.cleanupStaged(journal)
 			return nil, err
 		}
+		oldPkgs[idx] = oldPkg
+		oldFilesMap := make(map[string]db.FileRecord)
+		if oldPkg != nil {
+			oldFiles, _ := pkgfs.ReadPackageFiles(e.Cfg, info.Meta.Name, info.Meta.Arch)
+			for _, f := range oldFiles {
+				oldFilesMap[f.Path] = f
+				oldPaths = append(oldPaths, f.Path)
+			}
+		}
+		oldFilesMaps[idx] = oldFilesMap
+	}
+	ownersLookup, err := pkgfs.FindFileOwnersBatch(e.Cfg, oldPaths)
+	if err != nil {
+		e.cleanupStaged(journal)
+		return nil, err
+	}
+
+	for idx, info := range infos {
+		oldPkg := oldPkgs[idx]
 		postHook := "post_install"
 		if oldPkg != nil && oldPkg.Status == "installed" {
 			postHook = "post_upgrade"
@@ -135,7 +159,7 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (noti
 		if script := info.Hooks[postHook]; strings.TrimSpace(script) != "" {
 			postHooks = append(postHooks, struct{ pkg, hook, script string }{info.Meta.Name + ":" + info.Meta.Arch, postHook, script})
 		}
-		oldFilesMap := make(map[string]db.FileRecord)
+		oldFilesMap := oldFilesMaps[idx]
 		var oldMeta flp.Meta
 		oldBackup := make(map[string]bool)
 		if oldPkg != nil {
@@ -144,10 +168,6 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (noti
 				for _, b := range protected {
 					oldBackup[b] = true
 				}
-			}
-			oldFiles, _ := pkgfs.ReadPackageFiles(e.Cfg, info.Meta.Name, info.Meta.Arch)
-			for _, f := range oldFiles {
-				oldFilesMap[f.Path] = f
 			}
 		}
 
@@ -215,7 +235,7 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (noti
 				}
 			}
 			// Only schedule removal if no other package still owns this shared file
-			owners, _ := pkgfs.FindFileOwners(e.Cfg, oldPath)
+			owners := ownersLookup.Owners(oldPath)
 			if len(owners) <= 1 {
 				staleFiles = append(staleFiles, FileAudit{
 					PkgName: info.Meta.Name, PkgArch: info.Meta.Arch,
@@ -235,7 +255,7 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (noti
 		})
 	}
 
-	reportProgress(opts.Progress, 3, 5, "准备提交")
+	reportProgress(opts.Progress, 4, 5, "提交事务")
 
 	// Phase 4: Commit (write journal -> atomic rename -> single SQLite transaction)
 	if err := e.writeJournal(journal); err != nil {
@@ -297,8 +317,6 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (noti
 		e.rollbackJournal(journal)
 		return nil, fmt.Errorf("write transaction history: %w", err)
 	}
-	reportProgress(opts.Progress, 4, 5, "提交事务")
-
 	journal.DBCommitted = true
 	_ = e.writeJournal(journal)
 
@@ -308,6 +326,8 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (noti
 			_ = os.Remove(ent.BackupPath)
 		}
 	}
+	triggerPaths := append(append([]string(nil), touchedPaths...), staleRemovalPaths...)
+	e.runPathTriggers(triggerPaths)
 	for _, t := range matchedTriggers {
 		_ = pkgfs.AddPendingTrigger(e.Cfg, t.Name)
 		skipped, tErr := triggers.Run(t, e.Cfg.RootDir, e.Cfg.IsCustomRoot())
@@ -365,6 +385,19 @@ func (e *Engine) Recover() (string, error) {
 }
 
 func (e *Engine) verifyConflicts(infos []*flp.PackageInfo, overwrite bool) error {
+	var paths []string
+	for _, info := range infos {
+		for _, f := range info.Files {
+			if f.Type != "dir" {
+				paths = append(paths, f.Path)
+			}
+		}
+	}
+	ownerLookup, err := pkgfs.FindFileOwnersBatch(e.Cfg, paths)
+	if err != nil {
+		return err
+	}
+
 	seen := make(map[string]string)
 	for _, info := range infos {
 		for _, f := range info.Files {
@@ -377,10 +410,7 @@ func (e *Engine) verifyConflicts(infos []*flp.PackageInfo, overwrite bool) error
 			}
 			seen[f.Path] = pkgKey
 
-			owners, err := pkgfs.FindFileOwners(e.Cfg, f.Path)
-			if err != nil {
-				return err
-			}
+			owners := ownerLookup.Owners(f.Path)
 			for _, o := range owners {
 				if o.PkgName == info.Meta.Name && o.PkgArch == info.Meta.Arch {
 					continue // upgrading self

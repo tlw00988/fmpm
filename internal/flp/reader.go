@@ -28,6 +28,9 @@ const (
 	// DataTarPrefix is the v1 payload archive name; compressed payloads append
 	// one of V1DataTarSuffixes.
 	DataTarPrefix = "data.tar"
+	// V1TriggerHookName is the fixed trigger script stored next to package.json.
+	// It receives the fired trigger names as arguments.
+	V1TriggerHookName = "trigger"
 )
 
 // V1DataTarSuffixes is the v1 payload compression priority order. zstd has
@@ -44,6 +47,7 @@ var V1HookNames = []string{
 	"post_purge",
 	"pre_upgrade",
 	"post_upgrade",
+	V1TriggerHookName,
 }
 
 var (
@@ -64,6 +68,7 @@ type Meta struct {
 	Depends     []string `json:"depends"`
 	Conflicts   []string `json:"conflicts"`
 	Backup      []string `json:"backup"`
+	Triggers    []string `json:"triggers"`
 	InstallSize int64    `json:"install_size"`
 }
 
@@ -82,6 +87,7 @@ type V1Meta struct {
 	Dependencies map[string]string `json:"dependencies"`
 	Breaks       map[string]string `json:"breaks"`
 	Break        map[string]string `json:"break"`
+	Triggers     []string          `json:"triggers"`
 }
 
 type ManifestEntry struct {
@@ -425,6 +431,30 @@ func normalizePreventPaths(items []string) []string {
 	return out
 }
 
+// NormalizeTriggers trims, normalizes and deduplicates v1 trigger
+// declarations while preserving their declaration order. Entries beginning
+// with "/" are file/directory triggers and are cleaned as absolute paths;
+// other entries are named triggers and are invoked manually.
+func NormalizeTriggers(items []string) []string {
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "/") {
+			t = path.Clean(t)
+		}
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	return out
+}
+
 // ToMeta converts v1 package metadata into the internal representation.
 func (v *V1Meta) ToMeta() Meta {
 	license := v.License
@@ -447,6 +477,7 @@ func (v *V1Meta) ToMeta() Meta {
 		Depends:     v1DependencyStrings(v.Dependencies),
 		Conflicts:   v1ConflictStrings(breaks),
 		Backup:      []string{},
+		Triggers:    NormalizeTriggers(v.Triggers),
 	}
 }
 

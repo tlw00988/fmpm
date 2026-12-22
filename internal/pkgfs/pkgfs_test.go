@@ -96,6 +96,19 @@ func TestInfoFilesLayoutAndPermissions(t *testing.T) {
 	if err != nil || len(owners) != 1 || owners[0].PkgName != "foo" || owners[0].PkgArch != "x86_64" {
 		t.Fatalf("FindFileOwners = %+v, %v", owners, err)
 	}
+	lookup, err := FindFileOwnersBatch(cfg, []string{"/usr/bin/foo", "/usr/bin", "/not/owned"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lookup.Owners("/usr/bin/foo"); len(got) != 1 || got[0].PkgName != "foo" {
+		t.Fatalf("FindFileOwnersBatch foo = %+v", got)
+	}
+	if got := lookup.Owners("/usr/bin"); len(got) != 1 || got[0].PkgName != "foo" {
+		t.Fatalf("FindFileOwnersBatch dir = %+v", got)
+	}
+	if got := lookup.Owners("/not/owned"); len(got) != 0 {
+		t.Fatalf("FindFileOwnersBatch unowned = %+v", got)
+	}
 	refs, err := DirRefCount(cfg, "/usr/bin")
 	if err != nil || refs != 1 {
 		t.Fatalf("DirRefCount = %d, %v", refs, err)

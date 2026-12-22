@@ -13,7 +13,7 @@ import (
 
 // runHookScript executes a v1 lifecycle hook. Hooks are intentionally not run
 // against an alternate --root: without a chroot they would operate on the host.
-func runHookScript(cfg *config.Config, pkg, hook, script string) error {
+func runHookScript(cfg *config.Config, pkg, hook, script string, args ...string) error {
 	if cfg.IsCustomRoot() {
 		return nil
 	}
@@ -57,7 +57,7 @@ func runHookScript(cfg *config.Config, pkg, hook, script string) error {
 		return cmd.Run()
 	}
 
-	err = run(tmpName)
+	err = run(tmpName, args...)
 	if err == nil {
 		return nil
 	}
@@ -66,7 +66,8 @@ func runHookScript(cfg *config.Config, pkg, hook, script string) error {
 		return fmt.Errorf("hook %s for %s exited with status %d", hook, pkg, exitErr.ExitCode())
 	}
 	// No usable shebang/executable format: fall back to /bin/sh, matching v1.
-	if shErr := run("/bin/sh", tmpName); shErr != nil {
+	shArgs := append([]string{tmpName}, args...)
+	if shErr := run("/bin/sh", shArgs...); shErr != nil {
 		var shExit *exec.ExitError
 		if errors.As(shErr, &shExit) {
 			return fmt.Errorf("hook %s for %s exited with status %d", hook, pkg, shExit.ExitCode())

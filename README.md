@@ -5,7 +5,7 @@
 ## 核心特性
 - **SQLite WAL 单表**：`packages.db` 只保存已安装软件包基本信息和状态（`installed` / `config-files`）；文件清单、钩子、受保护列表存入 `/var/lib/fmpm/info/`，事务历史写入 `history.log`。
 - **6 阶段原子事务**：`flock` 互斥锁 + 同目录暂存 `.fmpm-new.<txid>` + 原子 `rename` + `journal.json` 崩溃恢复。
-- **v1 `.flp`**：`package.json` + `data.tar.{zst,xz,gz,bz2}` + 8 个生命周期钩子 + `prevent_file`。
+- **v1 `.flp`**：`package.json` + `data.tar.{zst,xz,gz,bz2}` + 8 个生命周期钩子 + `trigger` 触发器脚本 + `prevent_file`。
 - **v1 仓库**：`/etc/fmpm/sources.list` + 根目录 `metadata`（JSON + OpenPGP 签名）+ `packages/<源>/<架构>/Packages.xz`，按 metadata 中的 SHA-256 增量下载。
 - **文件级审计**：`history.log` 记录每个事务以及被释放、删除或保留的文件路径、动作、状态和 SHA-256。
 - **配置保护**：升级时对 `backup`/`prevent_file` 文件三方合并，冲突写入 `.fmnew`。
@@ -15,14 +15,19 @@
 - **list 状态视图**：合并已安装包和仓库索引，列出所有包的 `已安装`、`未安装`、`配置文件残留`、手动/自动、固定状态。
 - **C ABI 与 Go SDK**：`capi/` 导出 `libfmpm.so`，`pkg/fmpm` 提供纯 Go 客户端。
 - **声明式触发器**：`triggers/*.toml` 支持路径匹配和安装/升级/卸载事件。
+- **包级触发器**：`.flp` 可在 `package.json` 的 `triggers` 中声明路径触发器或手动触发器，由包根目录的 `trigger` 脚本处理；`fmpm trigger-run` 可手动触发。
 
 ## `.flp` 格式
+
+完整说明见 [flp_file.md](./flp_file.md)，`package.json` 字段与依赖约束见
+[package_json.md](./package_json.md)。
 
 v1 归档是一个 tar（可带外层压缩，按魔数识别），根目录包含：
 
 - `package.json`（`meta_version: 1`，字段：`name`、`version`、`architecture`、`description`、`license`/`licence`、`dependencies`、`breaks`/`break`、`builder`、`homepage`）
-- `data.tar.zst` / `data.tar.xz` / `data.tar.gz` / `data.tar.bz2`（优先级：`zst → xz → gz → bz2`）
+- `data.tar.zst` / `data.tar.xz` / `data.tar.gz` / `data.tar.bz2`（优先级：`zst → xz → gz → bz2`；当前解压器尚未实现 bzip2，建议使用前三种）
 - 可选钩子：`pre_install`、`post_install`、`pre_remove`、`post_remove`、`pre_purge`、`post_purge`、`pre_upgrade`、`post_upgrade`
+- 可选 `trigger` 触发器脚本；`package.json` 的 `triggers` 数组声明以 `/` 开头的路径触发器和手动触发器
 - 可选 `prevent_file`（JSON 数组、JSON 字符串或逐行文本）
 
 `prevent_file` 会与包实际释放的文件列表求交集后写入 `<name>:<arch>.conffiles`；不属于该包的文件不会进入 protected 列表。
@@ -43,7 +48,7 @@ v1 归档是一个 tar（可带外层压缩，按魔数识别），根目录包�
 │   ├── <name>:<arch>.list      # 释放文件，一行一个相对路径
 │   ├── <name>:<arch>.conffiles # 受保护文件，一行一个绝对路径
 │   ├── <name>:<arch>.sha256s   # <sha256>  <相对路径>
-│   └── <name>:<arch>.<hook>    # 钩子脚本，0755
+│   └── <name>:<arch>.<hook>    # 生命周期钩子与 trigger 脚本，0755
 ├── lists/
 │   ├── <repo>.json             # 已同步的 v1 仓库解析索引
 │   └── <repo>/<arch>/Packages.xz # 本地原始索引，用于哈希比较
@@ -107,6 +112,7 @@ fmpm check                   # 检查依赖/冲突一致性
 fmpm clean                   # 清理下载缓存
 fmpm hold / unhold          # 锁定/解锁版本
 fmpm owns <path>             # 查询文件归属
+fmpm trigger-run <name>      # 按名称手动运行已安装包的 trigger 脚本
 fmpm history                 # 事务历史
 ```
 

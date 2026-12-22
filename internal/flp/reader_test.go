@@ -268,3 +268,32 @@ func TestParsePreventFileFormatsAndConstraints(t *testing.T) {
 		}
 	}
 }
+
+func TestReadV1TriggersAndTriggerHook(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "demo_1.0.0.flp")
+	buildV1Archive(t, p, V1Meta{
+		MetaVersion:  1,
+		Name:         "demo",
+		Version:      "1.0.0",
+		Architecture: "x86_64",
+		Triggers:     []string{"trigger1", "/usr/trigger2/", "trigger1", ""},
+	}, map[string]string{
+		"usr/share/demo/data": "data",
+	}, map[string]string{
+		"trigger": "#!/bin/sh\necho \"$@\"\n",
+	}, "")
+
+	info, err := ReadPackageInfo(p)
+	if err != nil {
+		t.Fatalf("ReadPackageInfo: %v", err)
+	}
+	if got, want := strings.Join(info.Meta.Triggers, ","), "trigger1,/usr/trigger2"; got != want {
+		t.Fatalf("normalized triggers = %q, want %q", got, want)
+	}
+	if info.Hooks[V1TriggerHookName] == "" {
+		t.Fatalf("trigger hook was not read")
+	}
+	if !IsV1HookName(V1TriggerHookName) {
+		t.Fatalf("%q must be recognized as a v1 hook", V1TriggerHookName)
+	}
+}

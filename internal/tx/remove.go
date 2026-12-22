@@ -276,6 +276,7 @@ func (e *Engine) RemovePackagesWithOptions(targets []RemoveTarget, opts RemoveOp
 	if _, err := pkgfs.AppendTransaction(e.Cfg, mode, historyItems, audits); err != nil {
 		return fmt.Errorf("write transaction history: %w", err)
 	}
+	e.runPathTriggers(touchedPaths)
 	for _, t := range matchedTriggers {
 		_ = pkgfs.AddPendingTrigger(e.Cfg, t.Name)
 		skipped, tErr := triggers.Run(t, e.Cfg.RootDir, e.Cfg.IsCustomRoot())
