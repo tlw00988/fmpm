@@ -25,7 +25,7 @@
 v1 归档是一个 tar（可带外层压缩，按魔数识别），根目录包含：
 
 - `package.json`（`meta_version: 1`，字段：`name`、`version`、`architecture`、`description`、`license`/`licence`、`dependencies`、`breaks`/`break`、`builder`、`homepage`）
-- `data.tar.zst` / `data.tar.xz` / `data.tar.gz` / `data.tar.bz2`（优先级：`zst → xz → gz → bz2`；当前解压器尚未实现 bzip2，建议使用前三种）
+- `data.tar.zst` / `data.tar.xz` / `data.tar.gz` / `data.tar.bz2`（优先级：`zst → xz → gz → bz2`；当前解压器尚未实现 bzip2，建议使用前三种）。系统存在 `xz` 命令时会自动用它加速 xz 解压，设置 `FMPM_XZ=0` 可强制使用纯 Go 解码器。
 - 可选钩子：`pre_install`、`post_install`、`pre_remove`、`post_remove`、`pre_purge`、`post_purge`、`pre_upgrade`、`post_upgrade`
 - 可选 `trigger` 触发器脚本；`package.json` 的 `triggers` 数组声明以 `/` 开头的路径触发器和手动触发器
 - 可选 `prevent_file`（JSON 数组、JSON 字符串或逐行文本）

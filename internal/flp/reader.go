@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/ulikunitz/xz"
@@ -164,6 +166,11 @@ func OpenDecompressor(r io.Reader) (io.ReadCloser, error) {
 	case len(head) >= 2 && bytes.Equal(head[:2], magicGzip):
 		return gzip.NewReader(br)
 	case len(head) >= 6 && bytes.Equal(head[:6], magicXZ):
+		if externalXZEnabled() {
+			if rc, err := openExternalXZ(br); err == nil {
+				return rc, nil
+			}
+		}
 		xr, err := xz.NewReader(br)
 		if err != nil {
 			return nil, err
@@ -172,6 +179,85 @@ func OpenDecompressor(r io.Reader) (io.ReadCloser, error) {
 	default:
 		return io.NopCloser(br), nil
 	}
+}
+
+// externalXZEnabled reports whether the system xz command may be used as a
+// faster decoder. Set FMPM_XZ=0 to always use the pure-Go decoder.
+func externalXZEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FMPM_XZ"))) {
+	case "0", "false", "off", "internal":
+		return false
+	}
+	return true
+}
+
+// openExternalXZ streams r through "xz -dc". It is used only for xz streams
+// because the pure-Go decoder is much slower on large packages.
+func openExternalXZ(r io.Reader) (io.ReadCloser, error) {
+	path, err := exec.LookPath("xz")
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(path, "-dc")
+	cmd.Stdin = r
+	cmd.Stderr = os.Stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &externalXZReader{cmd: cmd, out: out}, nil
+}
+
+type externalXZReader struct {
+	cmd     *exec.Cmd
+	out     io.ReadCloser
+	mu      sync.Mutex
+	eof     bool
+	closed  bool
+	waitErr error
+}
+
+func (x *externalXZReader) Read(p []byte) (int, error) {
+	n, err := x.out.Read(p)
+	if err == io.EOF {
+		x.mu.Lock()
+		x.eof = true
+		x.mu.Unlock()
+		if waitErr := x.finish(); waitErr != nil {
+			return n, fmt.Errorf("xz: %w", waitErr)
+		}
+	}
+	return n, err
+}
+
+func (x *externalXZReader) Close() error {
+	x.mu.Lock()
+	eof := x.eof
+	x.mu.Unlock()
+	if !eof && x.cmd.Process != nil {
+		_ = x.cmd.Process.Kill()
+	}
+	return x.finish()
+}
+
+func (x *externalXZReader) finish() error {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.closed {
+		return x.waitErr
+	}
+	x.closed = true
+	_ = x.out.Close()
+	x.waitErr = x.cmd.Wait()
+	if !x.eof {
+		// Early Close (for example after an extraction error); the kill status
+		// is not an error the caller needs to see.
+		return nil
+	}
+	return x.waitErr
 }
 
 func HashFile(path string) (string, error) {
