@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
+	"compress/bzip2"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -35,9 +36,9 @@ const (
 	V1TriggerHookName = "trigger"
 )
 
-// V1DataTarSuffixes is the v1 payload compression priority order. zstd has
-// the highest priority; the remaining suffixes keep the original xz/gz/bz2 order.
-var V1DataTarSuffixes = []string{"zst", "xz", "gz", "bz2"}
+// V1DataTarSuffixes is the v1 payload compression priority order. The first
+// matching entry is used exclusively; lower-priority entries are ignored.
+var V1DataTarSuffixes = []string{"zst", "xz", "bz2", "gz"}
 
 // V1HookNames lists the scripts supported by the v1 .flp format.
 var V1HookNames = []string{
@@ -56,6 +57,7 @@ var (
 	magicZstd = []byte{0x28, 0xb5, 0x2f, 0xfd}
 	magicGzip = []byte{0x1f, 0x8b}
 	magicXZ   = []byte{0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00}
+	magicBzip = []byte{'B', 'Z', 'h'}
 )
 
 type Meta struct {
@@ -131,7 +133,7 @@ func IsV1HookName(name string) bool {
 }
 
 // IsDataTarEntry reports whether name is a v1 payload archive (data.tar or
-// data.tar.xz / .gz / .bz2 / .zst).
+// data.tar.zst / .xz / .bz2 / .gz).
 func IsDataTarEntry(name string) bool {
 	return v1DataTarRank(name) >= 0
 }
@@ -165,6 +167,8 @@ func OpenDecompressor(r io.Reader) (io.ReadCloser, error) {
 		return io.NopCloser(zr), nil
 	case len(head) >= 2 && bytes.Equal(head[:2], magicGzip):
 		return gzip.NewReader(br)
+	case len(head) >= 4 && bytes.Equal(head[:3], magicBzip) && head[3] >= '1' && head[3] <= '9':
+		return io.NopCloser(bzip2.NewReader(br)), nil
 	case len(head) >= 6 && bytes.Equal(head[:6], magicXZ):
 		if externalXZEnabled() {
 			if rc, err := openExternalXZ(br); err == nil {
@@ -275,82 +279,110 @@ func HashFile(path string) (string, error) {
 
 // ReadPackageInfo reads metadata (and, for v1 archives, the payload manifest,
 // hooks and prevent_file) without extracting the package onto the filesystem.
+// It scans the outer archive first to choose exactly one payload according to
+// V1DataTarSuffixes, then reads only that payload.
 func ReadPackageInfo(flpPath string) (*PackageInfo, error) {
-	f, err := os.Open(flpPath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	dec, err := OpenDecompressor(f)
-	if err != nil {
-		return nil, err
-	}
-	defer dec.Close()
-
-	tr := tar.NewReader(dec)
 	info := &PackageInfo{}
 	var v1Meta *V1Meta
 	var preventRaw string
 	bestPayloadRank := -1
+	payloadEntry := ""
 
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
+	readOuter := func(fn func(*tar.Reader) error) error {
+		f, err := os.Open(flpPath)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		name := NormalizeEntryName(hdr.Name)
+		defer f.Close()
+		dec, err := OpenDecompressor(f)
+		if err != nil {
+			return err
+		}
+		defer dec.Close()
+		return fn(tar.NewReader(dec))
+	}
 
-		switch {
-		case name == V1MetaEntryPath:
-			raw, err := io.ReadAll(tr)
+	if err := readOuter(func(tr *tar.Reader) error {
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				return nil
+			}
 			if err != nil {
-				return nil, err
+				return err
 			}
-			var vm V1Meta
-			if err := json.Unmarshal(raw, &vm); err != nil {
-				return nil, fmt.Errorf("parse %s: %w", V1MetaEntryPath, err)
+			name := NormalizeEntryName(hdr.Name)
+
+			switch {
+			case name == V1MetaEntryPath:
+				raw, err := io.ReadAll(tr)
+				if err != nil {
+					return err
+				}
+				var vm V1Meta
+				if err := json.Unmarshal(raw, &vm); err != nil {
+					return fmt.Errorf("parse %s: %w", V1MetaEntryPath, err)
+				}
+				if vm.MetaVersion != 0 && vm.MetaVersion != 1 {
+					return fmt.Errorf("unsupported v1 meta_version: %d", vm.MetaVersion)
+				}
+				v1Meta = &vm
+			case name == PreventFileEntry:
+				raw, err := io.ReadAll(tr)
+				if err != nil {
+					return err
+				}
+				preventRaw = string(raw)
+			case IsV1HookName(name):
+				raw, err := io.ReadAll(tr)
+				if err != nil {
+					return err
+				}
+				if info.Hooks == nil {
+					info.Hooks = make(map[string]string)
+				}
+				info.Hooks[name] = string(raw)
+			case IsDataTarEntry(name):
+				rank := v1DataTarRank(name)
+				if bestPayloadRank < 0 || rank < bestPayloadRank {
+					bestPayloadRank = rank
+					payloadEntry = name
+				}
 			}
-			if vm.MetaVersion != 0 && vm.MetaVersion != 1 {
-				return nil, fmt.Errorf("unsupported v1 meta_version: %d", vm.MetaVersion)
-			}
-			v1Meta = &vm
-		case name == PreventFileEntry:
-			raw, err := io.ReadAll(tr)
-			if err != nil {
-				return nil, err
-			}
-			preventRaw = string(raw)
-		case IsV1HookName(name):
-			raw, err := io.ReadAll(tr)
-			if err != nil {
-				return nil, err
-			}
-			if info.Hooks == nil {
-				info.Hooks = make(map[string]string)
-			}
-			info.Hooks[name] = string(raw)
-		case IsDataTarEntry(name):
-			rank := v1DataTarRank(name)
-			if bestPayloadRank >= 0 && rank >= bestPayloadRank {
-				continue
-			}
-			files, err := readPayloadManifest(tr)
-			if err != nil {
-				return nil, fmt.Errorf("read %s: %w", name, err)
-			}
-			info.Files = files
-			info.PayloadEntry = name
-			bestPayloadRank = rank
 		}
+	}); err != nil {
+		return nil, err
 	}
 
 	if v1Meta == nil {
 		return nil, fmt.Errorf("%s not found in %s", V1MetaEntryPath, flpPath)
 	}
+	if payloadEntry != "" {
+		info.PayloadEntry = payloadEntry
+		if err := readOuter(func(tr *tar.Reader) error {
+			for {
+				hdr, err := tr.Next()
+				if err == io.EOF {
+					return fmt.Errorf("selected payload %s not found in %s", payloadEntry, flpPath)
+				}
+				if err != nil {
+					return err
+				}
+				if NormalizeEntryName(hdr.Name) != payloadEntry {
+					continue
+				}
+				files, err := readPayloadManifest(tr)
+				if err != nil {
+					return fmt.Errorf("read %s: %w", payloadEntry, err)
+				}
+				info.Files = files
+				return nil
+			}
+		}); err != nil {
+			return nil, err
+		}
+	}
+
 	info.Meta = v1Meta.ToMeta()
 	info.Meta.Backup = intersectPreventFiles(ParsePreventFile(preventRaw), info.Files)
 	if info.Hooks == nil {

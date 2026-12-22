@@ -5,7 +5,7 @@
 ## 核心特性
 - **SQLite WAL 单表**：`packages.db` 只保存已安装软件包基本信息和状态（`installed` / `config-files`）；文件清单、钩子、受保护列表存入 `/var/lib/fmpm/info/`，事务历史写入 `history.log`。
 - **6 阶段原子事务**：`flock` 互斥锁 + 同目录暂存 `.fmpm-new.<txid>` + 原子 `rename` + `journal.json` 崩溃恢复。
-- **v1 `.flp`**：`package.json` + `data.tar.{zst,xz,gz,bz2}` + 8 个生命周期钩子 + `trigger` 触发器脚本 + `prevent_file`。
+- **v1 `.flp`**：`package.json` + `data.tar.{zst,xz,bz2,gz}` + 8 个生命周期钩子 + `trigger` 触发器脚本 + `prevent_file`。
 - **v1 仓库**：`/etc/fmpm/sources.list` + 根目录 `metadata`（JSON + OpenPGP 签名）+ `packages/<源>/<架构>/Packages.xz`，按 metadata 中的 SHA-256 增量下载。
 - **文件级审计**：`history.log` 记录每个事务以及被释放、删除或保留的文件路径、动作、状态和 SHA-256。
 - **配置保护**：升级时对 `backup`/`prevent_file` 文件三方合并，冲突写入 `.fmnew`。
@@ -25,7 +25,7 @@
 v1 归档是一个 tar（可带外层压缩，按魔数识别），根目录包含：
 
 - `package.json`（`meta_version: 1`，字段：`name`、`version`、`architecture`、`description`、`license`/`licence`、`dependencies`、`breaks`/`break`、`builder`、`homepage`）
-- `data.tar.zst` / `data.tar.xz` / `data.tar.gz` / `data.tar.bz2`（优先级：`zst → xz → gz → bz2`；当前解压器尚未实现 bzip2，建议使用前三种）。系统存在 `xz` 命令时会自动用它加速 xz 解压，设置 `FMPM_XZ=0` 可强制使用纯 Go 解码器。
+- `data.tar.zst` / `data.tar.xz` / `data.tar.bz2` / `data.tar.gz`（优先级：`zst → xz → bz2 → gz`，只使用优先级最高的一个负载）。系统存在 `xz` 命令时会自动用它加速 xz 解压，设置 `FMPM_XZ=0` 可强制使用纯 Go 解码器。
 - 可选钩子：`pre_install`、`post_install`、`pre_remove`、`post_remove`、`pre_purge`、`post_purge`、`pre_upgrade`、`post_upgrade`
 - 可选 `trigger` 触发器脚本；`package.json` 的 `triggers` 数组声明以 `/` 开头的路径触发器和手动触发器
 - 可选 `prevent_file`（JSON 数组、JSON 字符串或逐行文本）

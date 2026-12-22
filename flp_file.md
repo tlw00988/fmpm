@@ -12,7 +12,7 @@
 ```text
 demo_1.0.0.flp (tar，可再压缩)
 ├── package.json          # 必需：元数据，见 package_json.md
-├── data.tar.zst          # 必需：实际文件，后缀可为 .zst/.xz/.gz/.bz2
+├── data.tar.zst          # 必需：实际文件，后缀可为 .zst/.xz/.bz2/.gz
 ├── pre_install           # 可选
 ├── post_install          # 可选
 ├── pre_remove            # 可选
@@ -26,7 +26,7 @@ demo_1.0.0.flp (tar，可再压缩)
 ```
 
 上面 `data.tar.zst` 的 `.zst` 只是示例，实际只能选择一种负载，且压缩后缀
-必须属于 `.zst`、`.xz`、`.gz`、`.bz2`，或者使用未压缩的 `data.tar`。
+必须属于 `.zst`、`.xz`、`.bz2`、`.gz`，或者使用未压缩的 `data.tar`。
 成员名在校验前会去掉开头的 `/` 和 `./`，但文件必须位于归档根目录。
 
 ## package.json
@@ -44,9 +44,9 @@ demo_1.0.0.flp (tar，可再压缩)
 - 保留 tar 头中的权限、UID、GID；普通文件会计算 SHA-256，供 `fmpm verify` 使用。
 - 目录和链接不计入安装大小。
 - 若同时存在多个负载成员，按 `data.tar.zst` → `data.tar.xz` →
-  `data.tar.gz` → `data.tar.bz2` → `data.tar` 的优先级选择第一个，其余忽略。
-- 负载本身也按魔数识别压缩。当前解压器支持 zstd、gzip 和 xz；`bz2` 后缀
-  虽会被识别，但 bzip2 解压尚未实现，因此不要生成 `.bz2` 负载。
+  `data.tar.bz2` → `data.tar.gz` → `data.tar` 的优先级选择第一个；一旦确定选中的成员，
+  就只读取和解压该成员，不会尝试其他负载。
+- 负载本身也按魔数识别压缩，当前支持 zstd、xz、bzip2 和 gzip。
 
 示例中的负载可用如下命令生成：
 

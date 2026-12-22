@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -168,7 +169,7 @@ func TestReadV1PackageInfo(t *testing.T) {
 }
 
 func TestReadV1PayloadCompressionsAndOrder(t *testing.T) {
-	if got, want := strings.Join(V1DataTarSuffixes, ","), "zst,xz,gz,bz2"; got != want {
+	if got, want := strings.Join(V1DataTarSuffixes, ","), "zst,xz,bz2,gz"; got != want {
 		t.Fatalf("v1 payload compression order = %q, want %q", got, want)
 	}
 	for _, suffix := range []string{"xz", "gz", "zst"} {
@@ -197,7 +198,9 @@ func TestReadV1PayloadCompressionsAndOrder(t *testing.T) {
 func TestReadV1SelectsHighestPriorityPayload(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "prio_1.0.0.flp")
 	meta := V1Meta{Name: "prio", Version: "1.0.0", Architecture: "x86_64"}
-	xzPayload := makeV1DataTar(t, map[string]string{"usr/bin/prio": "from-xz"}, "xz")
+	// The xz entry is deliberately corrupt: it must never be read because a
+	// higher-priority zstd payload exists.
+	xzPayload := []byte("not an xz stream")
 	zstPayload := makeV1DataTar(t, map[string]string{"usr/bin/prio": "from-zst"}, "zst")
 
 	f, err := os.Create(p)
@@ -237,6 +240,44 @@ func TestReadV1SelectsHighestPriorityPayload(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("manifest missing /usr/bin/prio: %+v", info.Files)
+	}
+}
+
+func TestReadV1SelectsBzip2Payload(t *testing.T) {
+	const fixture = "QlpoOTFBWSZTWXYEaAYAAIH7hMEAAEhAAP+ABAB2J94wAACACCAAdBqZTTajQGEA00yCUFNAAAAA5+3md0EDKACIVwFuGcoVEQGUbll4e8gJixRgiDyhYYgGBZRwC0YtEMOYFhzpbcFQR6p5Kc6tpUNB6/UqjxapSgPxdyRThQkHYEaAYA=="
+	payload, err := base64.StdEncoding.DecodeString(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "bz_1.0.0.flp")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	meta := V1Meta{MetaVersion: 1, Name: "bz", Version: "1.0.0", Architecture: "x86_64"}
+	metaJSON, _ := json.Marshal(meta)
+	writeTarFile(t, tw, "package.json", metaJSON, 0644)
+	writeTarFile(t, tw, "data.tar.bz2", payload, 0644)
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := ReadPackageInfo(p)
+	if err != nil {
+		t.Fatalf("ReadPackageInfo with data.tar.bz2: %v", err)
+	}
+	if info.PayloadEntry != "data.tar.bz2" {
+		t.Fatalf("selected payload = %q", info.PayloadEntry)
+	}
+	if len(info.Files) != 1 || info.Files[0].Path != "/usr/bin/demo" {
+		t.Fatalf("unexpected bzip2 manifest: %+v", info.Files)
+	}
+	sum := sha256.Sum256([]byte("payload"))
+	if info.Files[0].SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("unexpected bzip2 payload digest: %+v", info.Files[0])
 	}
 }
 
