@@ -12,6 +12,7 @@
 - **lifetime hooks**：支持 v1 的 pre/post install/remove/purge/upgrade 钩子；非 root 的 `--root` 模式下不执行钩子。
 - **新增命令**：`download`、`reinstall`、`clean`、`verify`、`show`、`check`、`purge`。
 - **进度条**：`update`/`install`/`upgrade`/`download`/`remove`/`purge` 等操作在终端显示下载和事务阶段进度；可用 `FMPM_PROGRESS=1` 强制开启。
+- **事务期间忽略中断**：安装/删除软件包的事务期间会忽略 `SIGINT`、`SIGTERM`、`SIGHUP`、`SIGQUIT`（`^C`、`kill` 等），事务开始前和下载软件包/索引阶段仍可正常取消；`SIGKILL` 无法捕获。
 - **list 状态视图**：合并已安装包和仓库索引，列出所有包的 `已安装`、`未安装`、`配置文件残留`、手动/自动、固定状态。
 - **C ABI 与 Go SDK**：`capi/` 导出 `libfmpm.so`，`pkg/fmpm` 提供纯 Go 客户端。
 - **声明式触发器**：`triggers/*.toml` 支持路径匹配和安装/升级/卸载事件。

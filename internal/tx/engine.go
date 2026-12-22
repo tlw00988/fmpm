@@ -64,6 +64,8 @@ func NewEngine(cfg *config.Config, database *db.DB) *Engine {
 
 // InstallLocalArchives executes a 6-phase atomic transaction for one or more .flp archives.
 func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (notices []string, err error) {
+	unblock := blockInterrupts()
+	defer unblock()
 	lock, err := AcquireLock(e.Cfg.LockPath())
 	if err != nil {
 		return nil, err

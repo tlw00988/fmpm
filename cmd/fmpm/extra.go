@@ -289,6 +289,8 @@ func cmdReinstall(rootDir string, args []string) int {
 		fmt.Fprintf(os.Stderr, "download failed: %v\n", err)
 		return 1
 	}
+	unblock := tx.BlockInterrupts()
+	defer unblock()
 	eng := tx.NewEngine(cfg, database)
 	for i, path := range paths {
 		bar, progressFn := newTxProgress("重装 " + items[i].rec.Name)
@@ -630,6 +632,8 @@ func cmdPurge(rootDir string, args []string) int {
 		fmt.Println("Aborted.")
 		return 0
 	}
+	unblock := tx.BlockInterrupts()
+	defer unblock()
 	eng := tx.NewEngine(cfg, database)
 	var installed []tx.RemoveTarget
 	for _, t := range targets {

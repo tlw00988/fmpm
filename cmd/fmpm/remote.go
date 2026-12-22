@@ -352,6 +352,20 @@ func executeSolverPlan(
 
 	eng := tx.NewEngine(cfg, database)
 
+	// Downloads stay interruptible. Once files start being installed or
+	// removed, keep the process alive until every transaction has finished.
+	var unblock func()
+	protect := func() {
+		if unblock == nil {
+			unblock = tx.BlockInterrupts()
+		}
+	}
+	defer func() {
+		if unblock != nil {
+			unblock()
+		}
+	}()
+
 	// Download & install/upgrade packages first (or remove if pure removal)
 	if len(installs) > 0 {
 		repoMap := make(map[string]config.RepoConfig)
@@ -399,6 +413,7 @@ func executeSolverPlan(
 			fmt.Fprintf(os.Stderr, "download failed: %v\n", err)
 			return 1
 		}
+		protect()
 
 		// Install each package preserving manual vs dependency install_reason
 		for i, p := range localPaths {
@@ -423,6 +438,7 @@ func executeSolverPlan(
 	}
 
 	if len(removes) > 0 {
+		protect()
 		bar, progressFn := newTxProgress("删除软件包")
 		err := eng.RemovePackagesWithOptions(removes, tx.RemoveOptions{Progress: progressFn})
 		bar.Done()

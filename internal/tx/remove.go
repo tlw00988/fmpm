@@ -48,6 +48,8 @@ func (e *Engine) RemovePackages(targets []RemoveTarget) error {
 // specified packages. Normal remove keeps prevent_file files and records the
 // package as config-files; Purge removes those files and the package record.
 func (e *Engine) RemovePackagesWithOptions(targets []RemoveTarget, opts RemoveOptions) error {
+	unblock := blockInterrupts()
+	defer unblock()
 	if len(targets) == 0 {
 		return nil
 	}
