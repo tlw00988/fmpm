@@ -8,6 +8,7 @@ import (
 	"github.com/flmpst/fmpm/internal/config"
 	"github.com/flmpst/fmpm/internal/db"
 	"github.com/flmpst/fmpm/internal/flp"
+	"github.com/flmpst/fmpm/internal/repo"
 	"github.com/flmpst/libsolver"
 )
 
@@ -16,9 +17,9 @@ type RemoteRecord struct {
 	Name     string
 	Arch     string
 	Version  string
-	Release  int
 	SHA256   string
 	Filename string
+	FileSize int64
 	Priority int
 	Meta     flp.Meta
 }
@@ -33,7 +34,7 @@ func New(cfg *config.Config, database *db.DB) *Bridge {
 }
 
 func (b *Bridge) loadState() ([]libsolver.Package, []libsolver.Package, map[string]RemoteRecord, error) {
-	installed, err := b.DB.ListPackages()
+	installed, err := b.DB.ListInstalledPackages()
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -53,35 +54,21 @@ func (b *Bridge) loadState() ([]libsolver.Package, []libsolver.Package, map[stri
 		sp.Name = p.Name
 		sp.Architecture = p.Arch
 		sp.Version = p.Version
-		sp.Essential = p.Essential
-		sp.Protected = p.Protected
 		sp.Pinned = p.Pinned
-		sp.MultiArch = p.MultiArch
-		sp.Impact = p.Impact
 		localPkgs = append(localPkgs, sp)
 	}
 
-	rows, err := b.DB.Conn().Query(`
-		SELECT rp.repo, rp.name, rp.arch, rp.version, rp.release, rp.sha256, rp.filename, rp.meta_json,
-		       COALESCE(r.priority, 50)
-		FROM repo_packages rp
-		LEFT JOIN repositories r ON r.name = rp.repo
-	`)
+	loaded, err := repo.LoadAllPackages(b.Cfg)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	defer rows.Close()
-
 	var remotePkgs []libsolver.Package
 	remoteIndex := make(map[string]RemoteRecord)
-	for rows.Next() {
-		var rec RemoteRecord
-		var metaJSON string
-		if err := rows.Scan(&rec.Repo, &rec.Name, &rec.Arch, &rec.Version, &rec.Release,
-			&rec.SHA256, &rec.Filename, &metaJSON, &rec.Priority); err != nil {
-			return nil, nil, nil, err
+	for _, lp := range loaded {
+		rec := RemoteRecord{
+			Repo: lp.Repo, Name: lp.Name, Arch: lp.Arch, Version: lp.Version,
+			SHA256: lp.SHA256, Filename: lp.Filename, FileSize: lp.FileSize, Priority: lp.Priority, Meta: lp.Meta,
 		}
-		_ = json.Unmarshal([]byte(metaJSON), &rec.Meta)
 		if p, ok := repoPrio[rec.Repo]; ok && p > 0 {
 			rec.Priority = p
 		}
@@ -93,13 +80,18 @@ func (b *Bridge) loadState() ([]libsolver.Package, []libsolver.Package, map[stri
 
 		key := fmt.Sprintf("%s@%s:%s#%s", rec.Name, rec.Arch, rec.Version, rec.Repo)
 		remoteIndex[key] = rec
-		// Also index without repo suffix for fallback lookup
 		plainKey := fmt.Sprintf("%s@%s:%s", rec.Name, rec.Arch, rec.Version)
 		if prev, exists := remoteIndex[plainKey]; !exists || rec.Priority > prev.Priority {
 			remoteIndex[plainKey] = rec
 		}
 	}
-	return localPkgs, remotePkgs, remoteIndex, rows.Err()
+	return localPkgs, remotePkgs, remoteIndex, nil
+}
+
+// RemoteIndex returns all synced remote package records keyed like loadState.
+func (b *Bridge) RemoteIndex() (map[string]RemoteRecord, error) {
+	_, _, idx, err := b.loadState()
+	return idx, err
 }
 
 func (b *Bridge) Resolve(targets []libsolver.Target, allowRemove, allowVendorChange bool) (libsolver.OutputData, map[string]RemoteRecord, error) {
@@ -180,7 +172,7 @@ func (b *Bridge) ResolveUpgradeAll(onlyNames []string, allowRemove, allowVendorC
 		}
 	}
 	if len(targets) == 0 {
-		return libsolver.OutputData{Status: "SUCCESS", MaxImpact: libsolver.ImpactNone}, remoteIndex, nil
+		return libsolver.OutputData{Status: "SUCCESS"}, remoteIndex, nil
 	}
 
 	out := libsolver.Resolve(libsolver.InputData{
@@ -197,7 +189,7 @@ func (b *Bridge) ResolveUpgradeAll(onlyNames []string, allowRemove, allowVendorC
 
 // FindOrphans returns installed dependency-reason packages not required by any other installed package.
 func (b *Bridge) FindOrphans() ([]db.InstalledPackage, error) {
-	installed, err := b.DB.ListPackages()
+	installed, err := b.DB.ListInstalledPackages()
 	if err != nil {
 		return nil, err
 	}
@@ -217,22 +209,10 @@ func (b *Bridge) FindOrphans() ([]db.InstalledPackage, error) {
 
 	var orphans []db.InstalledPackage
 	for _, p := range installed {
-		if p.InstallReason != db.ReasonDependency || p.Essential || p.Protected || p.Pinned {
+		if p.InstallReason != db.ReasonDependency || p.Pinned {
 			continue
 		}
-		needed := referenced[p.Name]
-		if !needed {
-			var meta flp.Meta
-			_ = json.Unmarshal([]byte(p.MetaJSON), &meta)
-			for _, prov := range meta.Provides {
-				pName, _ := splitProvide(prov)
-				if referenced[pName] {
-					needed = true
-					break
-				}
-			}
-		}
-		if !needed {
+		if !referenced[p.Name] {
 			orphans = append(orphans, p)
 		}
 	}
@@ -244,9 +224,6 @@ func metaToSolverPkg(m flp.Meta, repoName string, prio int) libsolver.Package {
 		Name:         m.Name,
 		Version:      m.Version,
 		Architecture: m.Arch,
-		Essential:    m.Essential,
-		MultiArch:    m.MultiArch,
-		Impact:       m.Impact,
 		Repository:   repoName,
 		RepoPriority: prio,
 	}
@@ -269,30 +246,12 @@ func metaToSolverPkg(m flp.Meta, repoName string, prio int) libsolver.Package {
 			sp.Dependencies = append(sp.Dependencies, group)
 		}
 	}
-	if len(m.Provides) > 0 {
-		sp.Provides = make(map[string][]string)
-		for _, rawProv := range m.Provides {
-			name, ver := splitProvide(rawProv)
-			if name != "" {
-				sp.Provides[name] = append(sp.Provides[name], ver)
-			}
-		}
-	}
 	if len(m.Conflicts) > 0 {
 		sp.Conflicts = make(map[string]string)
 		for _, rawConf := range m.Conflicts {
 			name, constraint := splitDepConstraint(strings.TrimSpace(rawConf))
 			if name != "" {
 				sp.Conflicts[name] = constraint
-			}
-		}
-	}
-	if len(m.Replaces) > 0 {
-		sp.Replaces = make(map[string]string)
-		for _, rawRep := range m.Replaces {
-			name, constraint := splitDepConstraint(strings.TrimSpace(rawRep))
-			if name != "" {
-				sp.Replaces[name] = constraint
 			}
 		}
 	}
@@ -304,13 +263,6 @@ func splitDepConstraint(s string) (name, constraint string) {
 		if idx := strings.Index(s, op); idx > 0 {
 			return strings.TrimSpace(s[:idx]), strings.TrimSpace(s[idx:])
 		}
-	}
-	return strings.TrimSpace(s), ""
-}
-
-func splitProvide(s string) (name, ver string) {
-	if idx := strings.IndexByte(s, '='); idx > 0 {
-		return strings.TrimSpace(s[:idx]), strings.TrimSpace(s[idx+1:])
 	}
 	return strings.TrimSpace(s), ""
 }

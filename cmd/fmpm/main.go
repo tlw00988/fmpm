@@ -4,12 +4,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/flmpst/fmpm/internal/config"
 	"github.com/flmpst/fmpm/internal/db"
 	"github.com/flmpst/fmpm/internal/i18n"
+	"github.com/flmpst/fmpm/internal/pkgfs"
 	"github.com/flmpst/fmpm/internal/repo"
 	"github.com/flmpst/fmpm/internal/triggers"
 	"github.com/flmpst/fmpm/internal/tx"
@@ -47,10 +49,24 @@ func main() {
 		os.Exit(cmdInstall(rootDir, rest))
 	case "install-local":
 		os.Exit(cmdInstallLocal(rootDir, rest))
+	case "download":
+		os.Exit(cmdDownload(rootDir, rest))
+	case "reinstall":
+		os.Exit(cmdReinstall(rootDir, rest))
+	case "clean":
+		os.Exit(cmdClean(rootDir, rest))
+	case "verify":
+		os.Exit(cmdVerify(rootDir, rest))
+	case "show":
+		os.Exit(cmdShow(rootDir, rest))
+	case "check":
+		os.Exit(cmdCheck(rootDir, rest))
 	case "upgrade", "up":
 		os.Exit(cmdUpgrade(rootDir, rest))
 	case "remove", "rm":
 		os.Exit(cmdRemove(rootDir, rest))
+	case "purge":
+		os.Exit(cmdPurge(rootDir, rest))
 	case "autoremove":
 		os.Exit(cmdAutoremove(rootDir, rest))
 	case "search", "se":
@@ -67,16 +83,10 @@ func main() {
 		os.Exit(cmdPin(rootDir, rest, false))
 	case "update", "ref", "refresh":
 		os.Exit(cmdUpdate(rootDir))
-	case "mirror":
-		os.Exit(cmdMirror(rootDir, rest))
-	case "apply-offline":
-		os.Exit(cmdApplyOffline(rootDir))
 	case "recovery":
 		os.Exit(cmdRecovery(rootDir))
 	case "triggers":
 		os.Exit(cmdTriggers(rootDir, rest))
-	case "search-command", "command-not-found":
-		os.Exit(cmdSearchCommand(rootDir, rest))
 	case "history":
 		os.Exit(cmdHistory(rootDir))
 	case "version", "-v", "--version":
@@ -100,19 +110,23 @@ Commands:
   install, in         Resolve, download & install packages (or local .flp files)
   upgrade, up         Upgrade installed packages from synced repositories
   remove, rm          Remove packages and dependent cascade safely
+  purge               Remove packages and delete residual config files
   autoremove          Remove orphaned dependency packages
   search, se          Search synced repositories
   info, if            Show package details from synced repositories
-  install-local       Install local .flp v2 package(s) directly
-  list, ls            List installed packages
+  show                Show detailed package information
+  install-local       Install local .flp v1 package(s) directly
+  download            Download packages without installing
+  reinstall           Reinstall currently installed package versions
+  clean               Clear the downloaded package cache
+  verify              Verify installed files and SHA-256 digests
+  check               Check dependency consistency of installed packages
+  list, ls            List all packages and their statuses
   owns <path>         Query which package(s) own a file
   hold / unhold       Pin or unpin a package version (aliases: pin / unpin)
-  update, ref         Sync enabled repositories (ETag/304 + OpenPGP + by-hash)
-  mirror              Manage mirrors (list | set <name> | add <url> | auto)
-  apply-offline       Apply staged @sre offline update plan
+  update, ref         Sync enabled v1 repositories (Packages.xz + OpenPGP)
   recovery            Recover from an interrupted transaction journal
   triggers            List or run pending system path triggers
-  search-command      Find which package provides a command (CNF)
   history             Show transaction history
   version             Show version
 `, i18n.T("app.banner", version))
@@ -135,8 +149,6 @@ func cmdInstallLocal(rootDir string, args []string) int {
 	rootFlag := fs.String("root", rootDir, "Target root directory (empty-root / chroot support)")
 	overwrite := fs.Bool("overwrite", false, "Overwrite untracked files on disk")
 	dbOnly := fs.Bool("db-only", false, "Record package in DB without writing files (MLFS bootstrap)")
-	forceOnline := fs.Bool("force-online", false, "Apply online even for critical_runtime packages")
-	forceOffline := fs.Bool("offline", false, "Stage transaction for @sre offline update")
 	_ = fs.Parse(args)
 
 	if fs.NArg() < 1 {
@@ -152,13 +164,14 @@ func cmdInstallLocal(rootDir string, args []string) int {
 	defer database.Close()
 
 	eng := tx.NewEngine(cfg, database)
-	maxImpact, notices, err := eng.InstallLocalArchives(fs.Args(), tx.InstallOptions{
-		Overwrite:    *overwrite,
-		DBOnly:       *dbOnly,
-		Manual:       true,
-		ForceOnline:  *forceOnline,
-		ForceOffline: *forceOffline,
+	bar, progressFn := newTxProgress("安装本地软件包")
+	notices, err := eng.InstallLocalArchives(fs.Args(), tx.InstallOptions{
+		Overwrite: *overwrite,
+		DBOnly:    *dbOnly,
+		Manual:    true,
+		Progress:  progressFn,
 	})
+	bar.Done()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "transaction failed: %v\n", err)
 		return 1
@@ -167,38 +180,114 @@ func cmdInstallLocal(rootDir string, args []string) int {
 	for _, n := range notices {
 		fmt.Println(n)
 	}
-	switch maxImpact {
-	case libsolver.ImpactReboot:
-		fmt.Println(i18n.T("tx.reboot_required"))
-	case libsolver.ImpactSession:
-		fmt.Println(i18n.T("tx.session_restart"))
-	}
 	fmt.Println(i18n.T("tx.done"))
 	return 0
 }
 
+type listEntry struct {
+	Name       string
+	Arch       string
+	Version    string
+	Status     string // installed | config-files | not-installed
+	Manual     bool
+	Pinned     bool
+	Repository string
+}
+
+func buildPackageList(cfg *config.Config, database *db.DB) ([]listEntry, error) {
+	installed, err := database.ListPackages()
+	if err != nil {
+		return nil, err
+	}
+	remote, err := repo.LoadAllPackages(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	entries := make(map[string]listEntry)
+	for _, p := range installed {
+		key := p.Name + "@" + p.Arch
+		entries[key] = listEntry{
+			Name:       p.Name,
+			Arch:       p.Arch,
+			Version:    p.Version,
+			Status:     p.Status,
+			Manual:     p.InstallReason == db.ReasonManual,
+			Pinned:     p.Pinned,
+			Repository: p.Repository,
+		}
+	}
+
+	bestRemote := make(map[string]repo.LoadedPackage)
+	for _, lp := range remote {
+		key := lp.Name + "@" + lp.Arch
+		cur, ok := bestRemote[key]
+		if !ok || libsolver.CompareEVR(lp.Version, cur.Version) > 0 ||
+			(libsolver.CompareEVR(lp.Version, cur.Version) == 0 && lp.Priority > cur.Priority) {
+			bestRemote[key] = lp
+		}
+	}
+	for key, lp := range bestRemote {
+		if _, exists := entries[key]; exists {
+			continue
+		}
+		entries[key] = listEntry{
+			Name: lp.Name, Arch: lp.Arch, Version: lp.Version,
+			Status: "not-installed", Repository: lp.Repo,
+		}
+	}
+
+	out := make([]listEntry, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Arch < out[j].Arch
+	})
+	return out, nil
+}
+
+func listStatusText(e listEntry) string {
+	status := ""
+	switch e.Status {
+	case "installed", "":
+		status = "已安装"
+	case "config-files":
+		status = "配置文件残留"
+	default:
+		status = "未安装"
+	}
+	if e.Status == "installed" || e.Status == "" || e.Status == "config-files" {
+		if e.Manual {
+			status += "，手动"
+		} else {
+			status += "，自动"
+		}
+	}
+	if e.Pinned {
+		status += "，已固定"
+	}
+	return status
+}
+
 func cmdList(rootDir string) int {
-	_, database, err := openEnv(rootDir)
+	cfg, database, err := openEnv(rootDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 	defer database.Close()
 
-	pkgs, err := database.ListPackages()
+	entries, err := buildPackageList(cfg, database)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	for _, p := range pkgs {
-		flags := ""
-		if p.Pinned {
-			flags += " [pinned]"
-		}
-		if p.Essential {
-			flags += " [essential]"
-		}
-		fmt.Printf("%s:%s %s-%d%s\n", p.Name, p.Arch, p.Version, p.Release, flags)
+	for _, e := range entries {
+		fmt.Printf("%s:%s %s [%s]\n", e.Name, e.Arch, e.Version, listStatusText(e))
 	}
 	return 0
 }
@@ -208,14 +297,14 @@ func cmdOwns(rootDir string, args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: fmpm owns <absolute-path>")
 		return 1
 	}
-	_, database, err := openEnv(rootDir)
+	cfg, database, err := openEnv(rootDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 	defer database.Close()
 
-	owners, err := database.GetFileOwners(args[0])
+	owners, err := pkgfs.FindFileOwners(cfg, args[0])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -277,133 +366,12 @@ func cmdUpdate(rootDir string) int {
 			continue
 		}
 		fmt.Printf("Syncing %s (priority=%d)...\n", rc.Name, rc.Priority)
-		if err := repo.SyncRepo(cfg, database, rc); err != nil {
+		if err := repo.SyncRepo(cfg, rc); err != nil {
 			fmt.Fprintf(os.Stderr, "error syncing %s: %v\n", rc.Name, err)
 			return 1
 		}
 	}
 	fmt.Println("Repositories synchronized.")
-	return 0
-}
-
-func cmdMirror(rootDir string, args []string) int {
-	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: fmpm mirror <list|set <name>|add <url>|auto> [group]")
-		return 1
-	}
-	cfg, err := config.Load(rootDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
-	}
-	group := "official"
-
-	switch args[0] {
-	case "list":
-		mg, err := cfg.LoadMirrorGroup(group)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "no mirror group %q found: %v\n", group, err)
-			return 1
-		}
-		for _, m := range mg.Mirrors {
-			mark := "[ ]"
-			if m.Enabled {
-				mark = "[*]"
-			}
-			fmt.Printf("%s %-12s %-8s %s\n", mark, m.Name, m.Region, m.URL)
-		}
-	case "set":
-		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: fmpm mirror set <name>")
-			return 1
-		}
-		mg, err := cfg.LoadMirrorGroup(group)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 1
-		}
-		found := false
-		var reordered []config.MirrorEntry
-		for _, m := range mg.Mirrors {
-			if m.Name == args[1] {
-				m.Enabled = true
-				reordered = append([]config.MirrorEntry{m}, reordered...)
-				found = true
-			} else {
-				reordered = append(reordered, m)
-			}
-		}
-		if !found {
-			fmt.Fprintf(os.Stderr, "mirror %q not found in group %q\n", args[1], group)
-			return 1
-		}
-		mg.Mirrors = reordered
-		if err := cfg.SaveMirrorGroup(mg); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 1
-		}
-		fmt.Printf("Active primary mirror set to %s\n", args[1])
-	case "add":
-		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: fmpm mirror add <base-url> [name]")
-			return 1
-		}
-		mg, err := cfg.LoadMirrorGroup(group)
-		if err != nil {
-			mg = &config.MirrorGroup{Name: group}
-		}
-		name := fmt.Sprintf("custom-%d", len(mg.Mirrors)+1)
-		if len(args) >= 3 {
-			name = args[2]
-		}
-		mg.Mirrors = append([]config.MirrorEntry{{Name: name, Region: "custom", URL: args[1], Enabled: true}}, mg.Mirrors...)
-		if err := cfg.SaveMirrorGroup(mg); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 1
-		}
-		fmt.Printf("Added mirror %s (%s)\n", name, args[1])
-	case "auto":
-		mg, err := cfg.LoadMirrorGroup(group)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 1
-		}
-		fmt.Println(i18n.T("mirror.testing", len(mg.Mirrors)))
-		results := repo.BenchmarkMirrors(mg, "rolling", "core", "x86_64", 5*time.Second)
-		mg.Mirrors = make([]config.MirrorEntry, 0, len(results))
-		for _, r := range results {
-			status := fmt.Sprintf("%dms", r.Latency.Milliseconds())
-			if !r.OK {
-				status = "FAIL: " + r.Err
-			}
-			fmt.Printf("  %-12s %-12s %s\n", r.Entry.Name, status, r.Entry.URL)
-			mg.Mirrors = append(mg.Mirrors, r.Entry)
-		}
-		if err := cfg.SaveMirrorGroup(mg); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 1
-		}
-		fmt.Println(i18n.T("mirror.updated", group))
-	default:
-		fmt.Fprintf(os.Stderr, "unknown mirror subcommand: %s\n", args[0])
-		return 1
-	}
-	return 0
-}
-
-func cmdApplyOffline(rootDir string) int {
-	cfg, database, err := openEnv(rootDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
-	}
-	defer database.Close()
-
-	if err := tx.NewEngine(cfg, database).ApplyOffline(); err != nil {
-		fmt.Fprintf(os.Stderr, "apply-offline failed: %v\n", err)
-		return 1
-	}
-	fmt.Println("Offline update applied successfully.")
 	return 0
 }
 
@@ -432,7 +400,7 @@ func cmdTriggers(rootDir string, args []string) int {
 	}
 	defer database.Close()
 
-	pending, err := database.ListPendingTriggers()
+	pending, err := pkgfs.ListPendingTriggers(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -453,50 +421,28 @@ func cmdTriggers(rootDir string, args []string) int {
 	for _, name := range pending {
 		t, ok := byName[name]
 		if !ok {
-			_ = database.ClearPendingTrigger(name)
+			_ = pkgfs.ClearPendingTrigger(cfg, name)
 			continue
 		}
 		skipped, err := triggers.Run(t, cfg.RootDir, cfg.IsCustomRoot())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 		} else if !skipped {
-			_ = database.ClearPendingTrigger(name)
+			_ = pkgfs.ClearPendingTrigger(cfg, name)
 		}
 	}
 	return 0
 }
 
-func cmdSearchCommand(rootDir string, args []string) int {
-	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: fmpm search-command <cmd>")
-		return 1
-	}
-	_, database, err := openEnv(rootDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
-	}
-	defer database.Close()
-
-	hits, err := database.SearchCommands(args[0])
-	if err != nil || len(hits) == 0 {
-		return 127
-	}
-	for _, h := range hits {
-		fmt.Printf("%s:%s  %s\n", h[0], h[1], h[2])
-	}
-	return 0
-}
-
 func cmdHistory(rootDir string) int {
-	_, database, err := openEnv(rootDir)
+	cfg, database, err := openEnv(rootDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 	defer database.Close()
 
-	hist, err := database.ListTransactions(20)
+	hist, err := pkgfs.ListTransactions(cfg, 20)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1

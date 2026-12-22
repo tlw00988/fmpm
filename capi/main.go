@@ -8,7 +8,6 @@ package main
 import "C"
 
 import (
-	"encoding/json"
 	"fmt"
 	"runtime/cgo"
 	"strings"
@@ -22,10 +21,9 @@ import (
 func main() {}
 
 type clientState struct {
-	mu               sync.Mutex
-	client           *fmpm.Client
-	lastErrC         *C.char
-	offlinePlanJSONC *C.char
+	mu       sync.Mutex
+	client   *fmpm.Client
+	lastErrC *C.char
 }
 
 func (s *clientState) setErr(msg string) {
@@ -35,16 +33,6 @@ func (s *clientState) setErr(msg string) {
 	}
 	if msg != "" {
 		s.lastErrC = C.CString(msg)
-	}
-}
-
-func (s *clientState) setOfflinePlanJSON(msg string) {
-	if s.offlinePlanJSONC != nil {
-		C.free(unsafe.Pointer(s.offlinePlanJSONC))
-		s.offlinePlanJSONC = nil
-	}
-	if msg != "" {
-		s.offlinePlanJSONC = C.CString(msg)
 	}
 }
 
@@ -59,10 +47,6 @@ func (s *clientState) close() {
 		C.free(unsafe.Pointer(s.lastErrC))
 		s.lastErrC = nil
 	}
-	if s.offlinePlanJSONC != nil {
-		C.free(unsafe.Pointer(s.offlinePlanJSONC))
-		s.offlinePlanJSONC = nil
-	}
 }
 
 type cachedPkg struct {
@@ -71,7 +55,6 @@ type cachedPkg struct {
 	arch        *C.char
 	description *C.char
 	repository  *C.char
-	impact      *C.char
 }
 
 type pkgListState struct {
@@ -87,7 +70,6 @@ func newPkgListState(pkgs []fmpm.RepoPackage) *pkgListState {
 			arch:        C.CString(p.Architecture),
 			description: C.CString(p.Description),
 			repository:  C.CString(p.Repository),
-			impact:      C.CString(p.Impact),
 		}
 	}
 	return ls
@@ -100,7 +82,6 @@ func (ls *pkgListState) close() {
 		C.free(unsafe.Pointer(it.arch))
 		C.free(unsafe.Pointer(it.description))
 		C.free(unsafe.Pointer(it.repository))
-		C.free(unsafe.Pointer(it.impact))
 	}
 	ls.items = nil
 }
@@ -495,7 +476,6 @@ func fmpm_pkg_list_get(h C.fmpm_pkg_list_handle_t, index C.size_t, outInfo *C.fm
 	outInfo.arch = it.arch
 	outInfo.description = it.description
 	outInfo.repository = it.repository
-	outInfo.impact = it.impact
 	return C.FMPM_OK
 }
 
@@ -544,37 +524,10 @@ func fmpm_client_install_local(h C.fmpm_client_handle_t, paths **C.char, pathCou
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	opts := tx.InstallOptions{
-		Overwrite:    (flags & C.FMPM_INSTALL_OVERWRITE) != 0,
-		Manual:       (flags & C.FMPM_INSTALL_MANUAL) != 0,
-		ForceOnline:  (flags & C.FMPM_INSTALL_FORCE_ONLINE) != 0,
-		ForceOffline: (flags & C.FMPM_INSTALL_FORCE_OFFLINE) != 0,
+		Overwrite: (flags & C.FMPM_INSTALL_OVERWRITE) != 0,
+		Manual:    (flags & C.FMPM_INSTALL_MANUAL) != 0,
 	}
-	if _, _, err := st.client.InstallLocal(goPaths, opts); err != nil {
-		st.setErr(err.Error())
-		return C.FMPM_ERR_IO
-	}
-	st.setErr("")
-	return C.FMPM_OK
-}
-
-//export fmpm_client_apply_offline
-func fmpm_client_apply_offline(h C.fmpm_client_handle_t) (rc C.fmpm_err_t) {
-	st, ok := getClientState(h)
-	if !ok {
-		return C.FMPM_ERR_INVALID_HANDLE
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			st.mu.Lock()
-			st.setErr(fmt.Sprintf("internal panic: %v", r))
-			st.mu.Unlock()
-			rc = C.FMPM_ERR_INTERNAL
-		}
-	}()
-
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if err := st.client.ApplyOffline(); err != nil {
+	if _, err := st.client.InstallLocal(goPaths, opts); err != nil {
 		st.setErr(err.Error())
 		return C.FMPM_ERR_IO
 	}
@@ -631,32 +584,10 @@ func fmpm_client_status(h C.fmpm_client_handle_t, outStatus *C.fmpm_status_t) (r
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	plan, err := st.client.PendingOfflineUpdate()
-	if err != nil {
-		st.setErr(err.Error())
-		return C.FMPM_ERR_IO
-	}
-
-	if plan != nil {
-		raw, _ := json.Marshal(plan)
-		st.setOfflinePlanJSON(string(raw))
-		outStatus.has_offline_plan = 1
-		outStatus.offline_plan_json = st.offlinePlanJSONC
-	} else {
-		st.setOfflinePlanJSON("")
-		outStatus.has_offline_plan = 0
-		outStatus.offline_plan_json = emptyCString
-	}
-
 	if st.client.HasInterruptedJournal() {
 		outStatus.has_interrupted_journal = 1
 	} else {
 		outStatus.has_interrupted_journal = 0
-	}
-	if st.client.NeedsReboot() {
-		outStatus.needs_reboot = 1
-	} else {
-		outStatus.needs_reboot = 0
 	}
 
 	st.setErr("")

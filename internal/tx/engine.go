@@ -17,18 +17,27 @@ import (
 	"github.com/flmpst/fmpm/internal/db"
 	"github.com/flmpst/fmpm/internal/flp"
 	"github.com/flmpst/fmpm/internal/i18n"
+	"github.com/flmpst/fmpm/internal/pkgfs"
 	"github.com/flmpst/fmpm/internal/triggers"
 	"github.com/flmpst/libsolver"
 )
 
 type InstallOptions struct {
-	Overwrite    bool
-	DBOnly       bool
-	Manual       bool
-	ForceOnline  bool
-	ForceOffline bool
-	Repository   string
+	Overwrite  bool
+	DBOnly     bool
+	Manual     bool
+	Repository string
+	Progress   func(step, total int, label string)
 }
+
+func reportProgress(p func(int, int, string), step, total int, label string) {
+	if p != nil {
+		p(step, total, label)
+	}
+}
+
+// FileAudit is one file-level history record.
+type FileAudit = pkgfs.FileAudit
 
 type JournalEntry struct {
 	FinalPath  string `json:"final_path"`
@@ -44,20 +53,6 @@ type Journal struct {
 	Entries     []JournalEntry `json:"entries"`
 }
 
-type OfflinePlan struct {
-	CreatedAt int64        `json:"created_at"`
-	MaxImpact string       `json:"max_impact"`
-	Packages  []OfflinePkg `json:"packages"`
-}
-
-type OfflinePkg struct {
-	ArchivePath string `json:"archive_path"`
-	SHA256      string `json:"sha256"`
-	Name        string `json:"name"`
-	Arch        string `json:"arch"`
-	Version     string `json:"version"`
-}
-
 type Engine struct {
 	Cfg *config.Config
 	DB  *db.DB
@@ -67,37 +62,34 @@ func NewEngine(cfg *config.Config, database *db.DB) *Engine {
 	return &Engine{Cfg: cfg, DB: database}
 }
 
-// InstallLocalArchives executes a 6-phase atomic transaction for one or more local .flp archives.
-func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (maxImpact string, notices []string, err error) {
+// InstallLocalArchives executes a 6-phase atomic transaction for one or more .flp archives.
+func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (notices []string, err error) {
 	lock, err := AcquireLock(e.Cfg.LockPath())
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	defer lock.Release()
 
 	// Phase 1 & 2: Read & Verify all packages before touching rootfs
 	infos := make([]*flp.PackageInfo, 0, len(paths))
-	maxImpact = libsolver.ImpactNone
 	for _, p := range paths {
 		info, err := flp.ReadPackageInfo(p)
 		if err != nil {
-			return "", nil, fmt.Errorf("read %s: %w", p, err)
+			return nil, fmt.Errorf("read %s: %w", p, err)
 		}
 		infos = append(infos, info)
-		maxImpact = libsolver.MaxImpact(maxImpact, info.Meta.Impact)
 	}
-
-	// Route critical_runtime desktop updates to @sre offline plan if policy requires
-	if !opts.DBOnly && e.Cfg.ShouldUseOffline(maxImpact, opts.ForceOffline, opts.ForceOnline) {
-		if err := e.stageOfflinePlan(paths, infos, maxImpact); err != nil {
-			return maxImpact, nil, err
-		}
-		return maxImpact, []string{i18n.T("tx.offline_staged", maxImpact, e.Cfg.OfflinePlanPath())}, nil
-	}
+	reportProgress(opts.Progress, 1, 5, "读取与校验")
 
 	if err := e.verifyConflicts(infos, opts.Overwrite); err != nil {
-		return maxImpact, nil, err
+		return nil, err
 	}
+	if !opts.DBOnly {
+		if err := e.runInstallPreHooks(infos); err != nil {
+			return nil, err
+		}
+	}
+	reportProgress(opts.Progress, 2, 5, "检查冲突")
 
 	txID := fmt.Sprintf("tx-%x", time.Now().UnixNano())
 	journal := &Journal{
@@ -107,27 +99,53 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (maxI
 
 	// Fast path: --db-only (for MLFS bootstrap adoption)
 	if opts.DBOnly {
-		if err := e.commitDBOnly(infos, opts); err != nil {
-			return maxImpact, nil, err
+		items, err := e.commitDBOnly(infos, opts)
+		if err != nil {
+			return nil, err
 		}
-		return maxImpact, nil, nil
+		reportProgress(opts.Progress, 3, 5, "写入软件包数据库")
+		for _, info := range infos {
+			if err := pkgfs.WritePackageInfo(e.Cfg, info.Meta.Name, info.Meta.Arch, info.Files, info.Meta.Backup, info.Hooks); err != nil {
+				return nil, fmt.Errorf("write package info: %w", err)
+			}
+		}
+		reportProgress(opts.Progress, 4, 5, "写入包信息文件")
+		_, _ = pkgfs.AppendTransaction(e.Cfg, "db-only", items, nil)
+		reportProgress(opts.Progress, 5, 5, "完成")
+		return nil, nil
 	}
 
 	// Phase 3: Same-directory staging (.fmpm-new.<txid>) per package — zero EXDEV, zero cross-package contamination
 	var touchedPaths []string
-	var staleRemovals []string
+	var staleFiles []FileAudit
 	var configNotes []string
-	var postCommits []struct{ pkg, script string }
+	var postHooks []struct{ pkg, hook, script string }
+	var audits []FileAudit
 
 	for idx, info := range infos {
 		oldPkg, err := e.DB.GetPackage(info.Meta.Name, info.Meta.Arch)
 		if err != nil {
 			e.cleanupStaged(journal)
-			return maxImpact, nil, err
+			return nil, err
+		}
+		postHook := "post_install"
+		if oldPkg != nil && oldPkg.Status == "installed" {
+			postHook = "post_upgrade"
+		}
+		if script := info.Hooks[postHook]; strings.TrimSpace(script) != "" {
+			postHooks = append(postHooks, struct{ pkg, hook, script string }{info.Meta.Name + ":" + info.Meta.Arch, postHook, script})
 		}
 		oldFilesMap := make(map[string]db.FileRecord)
+		var oldMeta flp.Meta
+		oldBackup := make(map[string]bool)
 		if oldPkg != nil {
-			oldFiles, _ := e.DB.GetPackageFiles(info.Meta.Name, info.Meta.Arch)
+			_ = json.Unmarshal([]byte(oldPkg.MetaJSON), &oldMeta)
+			if protected, err := pkgfs.ReadConffiles(e.Cfg, info.Meta.Name, info.Meta.Arch); err == nil {
+				for _, b := range protected {
+					oldBackup[b] = true
+				}
+			}
+			oldFiles, _ := pkgfs.ReadPackageFiles(e.Cfg, info.Meta.Name, info.Meta.Arch)
 			for _, f := range oldFiles {
 				oldFilesMap[f.Path] = f
 			}
@@ -142,7 +160,7 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (maxI
 		entries, notes, err := e.stageArchive(paths[idx], info, txID, oldFilesMap, backupSet)
 		if err != nil {
 			e.cleanupStaged(journal)
-			return maxImpact, nil, fmt.Errorf("stage %s: %w", info.Meta.Name, err)
+			return nil, fmt.Errorf("stage %s: %w", info.Meta.Name, err)
 		}
 		for _, ent := range entries {
 			dup := false
@@ -162,37 +180,72 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (maxI
 			newFileSet[mf.Path] = true
 			touchedPaths = append(touchedPaths, mf.Path)
 		}
-		for oldPath := range oldFilesMap {
-			if !newFileSet[oldPath] {
-				// Only schedule removal if no other package still owns this shared file
-				owners, _ := e.DB.GetFileOwners(oldPath)
-				if len(owners) <= 1 {
-					staleRemovals = append(staleRemovals, oldPath)
+		for _, mf := range info.Files {
+			if mf.Type == "dir" {
+				continue
+			}
+			audits = append(audits, FileAudit{
+				PkgName: info.Meta.Name, PkgArch: info.Meta.Arch,
+				Path: mf.Path, Action: "released", State: "installed", SHA256: mf.SHA256,
+			})
+		}
+		for oldPath, oldRec := range oldFilesMap {
+			if newFileSet[oldPath] {
+				continue
+			}
+			// Files protected by the previous version stay on disk even if the
+			// new version no longer ships them.
+			if oldBackup[oldPath] {
+				audits = append(audits, FileAudit{
+					PkgName: info.Meta.Name, PkgArch: info.Meta.Arch,
+					Path: oldPath, Action: "kept", State: "config-files", SHA256: oldRec.SHA256,
+				})
+				continue
+			}
+			// v1 keeps user-modified files during upgrades.
+			if oldMeta.MetaVersion == 1 && oldRec.Type == "reg" && oldRec.SHA256 != "" {
+				full := filepath.Join(e.Cfg.RootDir, strings.TrimPrefix(oldPath, "/"))
+				if diskSHA, err := flp.HashFile(full); err == nil && diskSHA != oldRec.SHA256 {
+					fmt.Fprintf(os.Stderr, "warning: %s was modified, keeping it during upgrade\n", oldPath)
+					audits = append(audits, FileAudit{
+						PkgName: info.Meta.Name, PkgArch: info.Meta.Arch,
+						Path: oldPath, Action: "kept", State: "kept", SHA256: oldRec.SHA256,
+					})
+					continue
 				}
 			}
+			// Only schedule removal if no other package still owns this shared file
+			owners, _ := pkgfs.FindFileOwners(e.Cfg, oldPath)
+			if len(owners) <= 1 {
+				staleFiles = append(staleFiles, FileAudit{
+					PkgName: info.Meta.Name, PkgArch: info.Meta.Arch,
+					Path: oldPath, Action: "removed", State: "removed", SHA256: oldRec.SHA256,
+				})
+			}
 		}
-		if strings.TrimSpace(info.PostCommit) != "" {
-			postCommits = append(postCommits, struct{ pkg, script string }{info.Meta.Name, info.PostCommit})
-		}
-		notices = append(notices, info.Meta.Notices...)
 	}
 
-	for _, sp := range staleRemovals {
+	var staleRemovalPaths []string
+	for _, sp := range staleFiles {
+		staleRemovalPaths = append(staleRemovalPaths, sp.Path)
+		audits = append(audits, sp)
 		journal.Entries = append(journal.Entries, JournalEntry{
-			FinalPath:  filepath.Join(e.Cfg.RootDir, strings.TrimPrefix(sp, "/")),
+			FinalPath:  filepath.Join(e.Cfg.RootDir, strings.TrimPrefix(sp.Path, "/")),
 			RemoveOnly: true,
 		})
 	}
 
+	reportProgress(opts.Progress, 3, 5, "准备提交")
+
 	// Phase 4: Commit (write journal -> atomic rename -> single SQLite transaction)
 	if err := e.writeJournal(journal); err != nil {
 		e.cleanupStaged(journal)
-		return maxImpact, nil, err
+		return nil, err
 	}
 
 	// Declarative systemd pre-disable for any removed unit files
 	if !e.Cfg.IsCustomRoot() {
-		e.disableRemovedUnits(staleRemovals)
+		e.disableRemovedUnits(staleRemovalPaths)
 	}
 
 	// Atomic same-directory rename: move existing -> .fmpm-old.<txid>, move .fmpm-new.<txid> -> final
@@ -211,13 +264,13 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (maxI
 			bak := ent.FinalPath + ".fmpm-old." + txID
 			if err := os.Rename(ent.FinalPath, bak); err != nil {
 				e.rollbackJournal(journal)
-				return maxImpact, nil, fmt.Errorf("backup %s: %w", ent.FinalPath, err)
+				return nil, fmt.Errorf("backup %s: %w", ent.FinalPath, err)
 			}
 			ent.BackupPath = bak
 		}
 		if err := os.Rename(ent.StagedPath, ent.FinalPath); err != nil {
 			e.rollbackJournal(journal)
-			return maxImpact, nil, fmt.Errorf("commit %s: %w", ent.FinalPath, err)
+			return nil, fmt.Errorf("commit %s: %w", ent.FinalPath, err)
 		}
 	}
 
@@ -229,10 +282,22 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (maxI
 	if e.Cfg.IsCustomRoot() {
 		mode = "root"
 	}
-	if err := e.commitDB(infos, opts, matchedTriggers, mode); err != nil {
+	items, err := e.commitDB(infos, opts)
+	if err != nil {
 		e.rollbackJournal(journal)
-		return maxImpact, nil, fmt.Errorf("db commit: %w", err)
+		return nil, fmt.Errorf("db commit: %w", err)
 	}
+	for _, info := range infos {
+		if err := pkgfs.WritePackageInfo(e.Cfg, info.Meta.Name, info.Meta.Arch, info.Files, info.Meta.Backup, info.Hooks); err != nil {
+			e.rollbackJournal(journal)
+			return nil, fmt.Errorf("write package info: %w", err)
+		}
+	}
+	if _, err := pkgfs.AppendTransaction(e.Cfg, mode, items, audits); err != nil {
+		e.rollbackJournal(journal)
+		return nil, fmt.Errorf("write transaction history: %w", err)
+	}
+	reportProgress(opts.Progress, 4, 5, "提交事务")
 
 	journal.DBCommitted = true
 	_ = e.writeJournal(journal)
@@ -244,35 +309,24 @@ func (e *Engine) InstallLocalArchives(paths []string, opts InstallOptions) (maxI
 		}
 	}
 	for _, t := range matchedTriggers {
+		_ = pkgfs.AddPendingTrigger(e.Cfg, t.Name)
 		skipped, tErr := triggers.Run(t, e.Cfg.RootDir, e.Cfg.IsCustomRoot())
 		if tErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: %v\n", tErr)
 		} else if !skipped {
-			_ = e.DB.ClearPendingTrigger(t.Name)
+			_ = pkgfs.ClearPendingTrigger(e.Cfg, t.Name)
 		}
 	}
-	for _, pc := range postCommits {
-		if e.Cfg.IsCustomRoot() {
-			notices = append(notices, fmt.Sprintf("skipped post_commit for %s in --root mode", pc.pkg))
-			continue
-		}
-		cmd := exec.Command("sh", "-c", pc.script)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: post_commit for %s failed (non-fatal): %v\n", pc.pkg, err)
+	for _, ph := range postHooks {
+		if err := runHookScript(e.Cfg, ph.pkg, ph.hook, ph.script); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 		}
 	}
-
-	if !e.Cfg.IsCustomRoot() && maxImpact == libsolver.ImpactReboot {
-		_ = os.MkdirAll("/run/fmpm", 0755)
-		_ = os.WriteFile("/run/fmpm/reboot-required", []byte("reboot\n"), 0644)
-	}
-
 	// Phase 6: Clean
 	_ = os.Remove(e.Cfg.JournalPath())
+	reportProgress(opts.Progress, 5, 5, "完成")
 	notices = append(configNotes, notices...)
-	return maxImpact, notices, nil
+	return notices, nil
 }
 
 // Recover inspects an incomplete journal.json after a crash and either rolls back or completes cleanup.
@@ -310,93 +364,20 @@ func (e *Engine) Recover() (string, error) {
 	return fmt.Sprintf("rolled back uncommitted %s cleanly", j.TxID), nil
 }
 
-// ApplyOffline applies a staged offline-plan.json (invoked inside @sre with --root /mnt/sysroot).
-func (e *Engine) ApplyOffline() error {
-	raw, err := os.ReadFile(e.Cfg.OfflinePlanPath())
-	if err != nil {
-		return fmt.Errorf("read offline plan: %w", err)
-	}
-	var plan OfflinePlan
-	if err := json.Unmarshal(raw, &plan); err != nil {
-		return err
-	}
-	var paths []string
-	for _, p := range plan.Packages {
-		got, err := flp.HashFile(p.ArchivePath)
-		if err != nil {
-			return fmt.Errorf("missing offline archive %s: %w", p.ArchivePath, err)
-		}
-		if got != p.SHA256 {
-			return fmt.Errorf("offline archive hash mismatch for %s", p.ArchivePath)
-		}
-		paths = append(paths, p.ArchivePath)
-	}
-	if _, _, err := e.InstallLocalArchives(paths, InstallOptions{ForceOnline: true, Manual: true}); err != nil {
-		return err
-	}
-	return os.Remove(e.Cfg.OfflinePlanPath())
-}
-
-func (e *Engine) stageOfflinePlan(paths []string, infos []*flp.PackageInfo, maxImpact string) error {
-	plan := OfflinePlan{
-		CreatedAt: time.Now().Unix(),
-		MaxImpact: maxImpact,
-	}
-	for i, info := range infos {
-		absPath, err := filepath.Abs(paths[i])
-		if err != nil {
-			return err
-		}
-		plan.Packages = append(plan.Packages, OfflinePkg{
-			ArchivePath: absPath,
-			SHA256:      info.ArchiveSHA,
-			Name:        info.Meta.Name,
-			Arch:        info.Meta.Arch,
-			Version:     info.Meta.Version,
-		})
-	}
-	raw, err := json.MarshalIndent(plan, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(e.Cfg.OfflinePlanPath()), 0755); err != nil {
-		return err
-	}
-	return os.WriteFile(e.Cfg.OfflinePlanPath(), raw, 0644)
-}
-
 func (e *Engine) verifyConflicts(infos []*flp.PackageInfo, overwrite bool) error {
-	txSeen := make(map[string]struct {
-		name      string
-		arch      string
-		multiArch string
-		sha       string
-	})
-
+	seen := make(map[string]string)
 	for _, info := range infos {
 		for _, f := range info.Files {
 			if f.Type == "dir" {
 				continue
 			}
-			// 1. Intra-transaction conflict check
-			if prev, ok := txSeen[f.Path]; ok {
-				sameShared := prev.name == info.Meta.Name &&
-					prev.multiArch == "same" && info.Meta.MultiArch == "same" &&
-					prev.sha != "" && prev.sha == f.SHA256
-				if !sameShared {
-					return fmt.Errorf("intra-transaction file conflict on %s between %s:%s and %s:%s",
-						f.Path, prev.name, prev.arch, info.Meta.Name, info.Meta.Arch)
-				}
+			pkgKey := info.Meta.Name + ":" + info.Meta.Arch
+			if prev, ok := seen[f.Path]; ok {
+				return fmt.Errorf("intra-transaction file conflict on %s between %s and %s", f.Path, prev, pkgKey)
 			}
-			txSeen[f.Path] = struct {
-				name      string
-				arch      string
-				multiArch string
-				sha       string
-			}{info.Meta.Name, info.Meta.Arch, info.Meta.MultiArch, f.SHA256}
+			seen[f.Path] = pkgKey
 
-			// 2. Database conflict check (excluding self-upgrade and multi_arch=same identical SHA256)
-			owners, err := e.DB.GetFileOwners(f.Path)
+			owners, err := pkgfs.FindFileOwners(e.Cfg, f.Path)
 			if err != nil {
 				return err
 			}
@@ -404,13 +385,9 @@ func (e *Engine) verifyConflicts(infos []*flp.PackageInfo, overwrite bool) error
 				if o.PkgName == info.Meta.Name && o.PkgArch == info.Meta.Arch {
 					continue // upgrading self
 				}
-				if o.PkgName == info.Meta.Name && info.Meta.MultiArch == "same" && f.SHA256 != "" && o.SHA256 == f.SHA256 {
-					continue // multi_arch=same shared identical file
-				}
 				return fmt.Errorf("file conflict: %s is already owned by %s:%s", f.Path, o.PkgName, o.PkgArch)
 			}
 
-			// 3. Untracked disk file check
 			if !overwrite && len(owners) == 0 {
 				full := filepath.Join(e.Cfg.RootDir, strings.TrimPrefix(f.Path, "/"))
 				if _, err := os.Lstat(full); err == nil {
@@ -435,9 +412,37 @@ func (e *Engine) stageArchive(archivePath string, info *flp.PackageInfo, txID st
 	}
 	defer dec.Close()
 
+	tr := tar.NewReader(dec)
+	target := info.PayloadEntry
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil, nil, fmt.Errorf("v1 package has no data.tar entry")
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		name := flp.NormalizeEntryName(hdr.Name)
+		if target != "" {
+			if name != target {
+				continue
+			}
+		} else if !flp.IsDataTarEntry(name) {
+			continue
+		}
+		payload, err := flp.OpenDecompressor(tr)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open %s: %w", name, err)
+		}
+		defer payload.Close()
+		return e.stageRootfsTar(tar.NewReader(payload), info, txID, oldFiles, backupSet)
+	}
+}
+
+// stageRootfsTar stages every rootfs entry from tr next to its final path.
+func (e *Engine) stageRootfsTar(tr *tar.Reader, info *flp.PackageInfo, txID string, oldFiles map[string]db.FileRecord, backupSet map[string]bool) ([]JournalEntry, []string, error) {
 	var entries []JournalEntry
 	var notes []string
-	tr := tar.NewReader(dec)
 
 	// Build manifest lookup for SHA256 on backup files
 	manifestSHA := make(map[string]string, len(info.Files))
@@ -453,12 +458,13 @@ func (e *Engine) stageArchive(archivePath string, info *flp.PackageInfo, txID st
 		if err != nil {
 			return nil, nil, err
 		}
-		if hdr.Name == ".FLP" || strings.HasPrefix(hdr.Name, ".FLP/") {
+		name := flp.NormalizeEntryName(hdr.Name)
+		if name == "" || name == "." {
 			continue
 		}
 
-		cleanRel := filepath.Clean(hdr.Name)
-		if strings.HasPrefix(cleanRel, "..") {
+		cleanRel := filepath.Clean(name)
+		if cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
 			return nil, nil, fmt.Errorf("illegal path in archive: %s", hdr.Name)
 		}
 		absLogical := "/" + filepath.ToSlash(cleanRel)
@@ -503,7 +509,7 @@ func (e *Engine) stageArchive(archivePath string, info *flp.PackageInfo, txID st
 
 		stagedPath := filepath.Join(filepath.Dir(finalPath), "."+filepath.Base(finalPath)+".fmpm-new."+txID)
 		switch hdr.Typeflag {
-		case tar.TypeReg:
+		case tar.TypeReg, tar.TypeRegA:
 			if err := writeRegFile(stagedPath, tr, hdr); err != nil {
 				return nil, nil, err
 			}
@@ -513,7 +519,11 @@ func (e *Engine) stageArchive(archivePath string, info *flp.PackageInfo, txID st
 				return nil, nil, err
 			}
 		case tar.TypeLink:
-			linkTarget := filepath.Join(e.Cfg.RootDir, filepath.Clean(hdr.Linkname))
+			linkRel := filepath.Clean(flp.NormalizeEntryName(hdr.Linkname))
+			if linkRel == ".." || strings.HasPrefix(linkRel, "../") {
+				return nil, nil, fmt.Errorf("illegal hard link target in archive: %s", hdr.Linkname)
+			}
+			linkTarget := filepath.Join(e.Cfg.RootDir, linkRel)
 			_ = os.Remove(stagedPath)
 			if err := os.Link(linkTarget, stagedPath); err != nil {
 				return nil, nil, err
@@ -567,108 +577,45 @@ func writeRegFile(dest string, r io.Reader, hdr *tar.Header) error {
 	return nil
 }
 
-func (e *Engine) commitDB(infos []*flp.PackageInfo, opts InstallOptions, matchedTriggers []triggers.Trigger, mode string) error {
-	return e.DB.Tx(func(tx *sql.Tx) error {
+func (e *Engine) commitDB(infos []*flp.PackageInfo, opts InstallOptions) ([]pkgfs.TransactionItem, error) {
+	var items []pkgfs.TransactionItem
+	err := e.DB.Tx(func(tx *sql.Tx) error {
 		reason := db.ReasonDependency
 		if opts.Manual {
 			reason = db.ReasonManual
 		}
 		now := time.Now().Unix()
-
-		res, err := tx.Exec(`INSERT INTO transactions(timestamp, success, mode) VALUES(?, 1, ?)`, now, mode)
-		if err != nil {
-			return err
-		}
-		txID, _ := res.LastInsertId()
-
 		for _, info := range infos {
 			m := info.Meta
-			var oldVer sql.NullString
-			_ = tx.QueryRow(`SELECT version FROM packages WHERE name = ? AND arch = ?`, m.Name, m.Arch).Scan(&oldVer)
-
+			var oldVer, oldStatus sql.NullString
+			_ = tx.QueryRow(`SELECT version, status FROM packages WHERE name = ? AND arch = ?`, m.Name, m.Arch).Scan(&oldVer, &oldStatus)
 			action := libsolver.ActionInstall
-			if oldVer.Valid {
+			if oldStatus.Valid && oldStatus.String == "installed" {
 				action = libsolver.ActionUpgrade
-				// Clear previous ownership rows before inserting new file set
-				if _, err := tx.Exec(`DELETE FROM pkg_files WHERE pkg_name = ? AND pkg_arch = ?`, m.Name, m.Arch); err != nil {
-					return err
-				}
-				if _, err := tx.Exec(`DELETE FROM pkg_dirs WHERE pkg_name = ? AND pkg_arch = ?`, m.Name, m.Arch); err != nil {
-					return err
-				}
-				if _, err := tx.Exec(`DELETE FROM pkg_relations WHERE pkg_name = ? AND pkg_arch = ?`, m.Name, m.Arch); err != nil {
-					return err
-				}
-			}
-
-			ess := 0
-			if m.Essential {
-				ess = 1
 			}
 			_, err := tx.Exec(`
-				INSERT INTO packages(name, arch, version, release, install_reason, essential, multi_arch, impact, install_size, install_time, repository, meta_json)
-				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				INSERT INTO packages(name, arch, version, status, install_reason, install_size, install_time, repository, meta_json)
+				VALUES(?, ?, ?, 'installed', ?, ?, ?, ?, ?)
 				ON CONFLICT(name, arch) DO UPDATE SET
-					version=excluded.version, release=excluded.release, essential=excluded.essential,
-					multi_arch=excluded.multi_arch, impact=excluded.impact, install_size=excluded.install_size,
-					install_time=excluded.install_time, repository=excluded.repository, meta_json=excluded.meta_json
-			`, m.Name, m.Arch, m.Version, m.Release, reason, ess, m.MultiArch, m.Impact, m.InstallSize, now, opts.Repository, info.RawMeta)
+					version=excluded.version, status='installed', install_reason=excluded.install_reason,
+					install_size=excluded.install_size, install_time=excluded.install_time,
+					repository=excluded.repository, meta_json=excluded.meta_json
+			`, m.Name, m.Arch, m.Version, reason, m.InstallSize, now, opts.Repository, info.RawMeta)
 			if err != nil {
 				return err
 			}
-
-			backupSet := make(map[string]bool, len(m.Backup))
-			for _, b := range m.Backup {
-				backupSet[b] = true
-			}
-			for _, f := range info.Files {
-				if f.Type == "dir" {
-					if _, err := tx.Exec(`INSERT OR IGNORE INTO pkg_dirs(path, pkg_name, pkg_arch) VALUES(?, ?, ?)`, f.Path, m.Name, m.Arch); err != nil {
-						return err
-					}
-					continue
-				}
-				isCfg := 0
-				if backupSet[f.Path] {
-					isCfg = 1
-				}
-				if _, err := tx.Exec(`
-					INSERT INTO file_entries(path, type, mode, uid, gid, size, sha256, is_config)
-					VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(path) DO UPDATE SET
-						type=excluded.type, mode=excluded.mode, uid=excluded.uid, gid=excluded.gid,
-						size=excluded.size, sha256=excluded.sha256, is_config=excluded.is_config
-				`, f.Path, f.Type, f.Mode, f.UID, f.GID, f.Size, f.SHA256, isCfg); err != nil {
-					return err
-				}
-				if _, err := tx.Exec(`INSERT OR IGNORE INTO pkg_files(path, pkg_name, pkg_arch) VALUES(?, ?, ?)`, f.Path, m.Name, m.Arch); err != nil {
-					return err
-				}
-			}
-
-			// Prune orphaned file_entries no longer referenced by any package
-			if _, err := tx.Exec(`DELETE FROM file_entries WHERE path NOT IN (SELECT path FROM pkg_files)`); err != nil {
-				return err
-			}
-
-			_, err = tx.Exec(`INSERT INTO transaction_items(txid, pkg_name, pkg_arch, old_version, new_version, action) VALUES(?, ?, ?, ?, ?, ?)`,
-				txID, m.Name, m.Arch, oldVer.String, m.Version, action)
-			if err != nil {
-				return err
-			}
-		}
-
-		for _, t := range matchedTriggers {
-			if err := e.DB.QueueTriggerTx(tx, t.Name); err != nil {
-				return err
-			}
+			items = append(items, pkgfs.TransactionItem{
+				PkgName: m.Name, PkgArch: m.Arch, OldVersion: oldVer.String,
+				NewVersion: m.Version, Action: action,
+			})
 		}
 		return nil
 	})
+	return items, err
 }
 
-func (e *Engine) commitDBOnly(infos []*flp.PackageInfo, opts InstallOptions) error {
-	return e.commitDB(infos, opts, nil, "db-only")
+func (e *Engine) commitDBOnly(infos []*flp.PackageInfo, opts InstallOptions) ([]pkgfs.TransactionItem, error) {
+	return e.commitDB(infos, opts)
 }
 
 func (e *Engine) writeJournal(j *Journal) error {

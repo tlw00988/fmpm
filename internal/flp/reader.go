@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -19,10 +21,30 @@ import (
 )
 
 const (
-	MetaEntryPath       = ".FLP/meta.json"
-	FilesEntryPath      = ".FLP/files.tsv"
-	PostCommitEntryPath = ".FLP/post_commit"
+	// V1MetaEntryPath is the metadata file at the root of a v1 .flp archive.
+	V1MetaEntryPath = "package.json"
+	// PreventFileEntry is the v1 keep-file list at the root of the archive.
+	PreventFileEntry = "prevent_file"
+	// DataTarPrefix is the v1 payload archive name; compressed payloads append
+	// one of V1DataTarSuffixes.
+	DataTarPrefix = "data.tar"
 )
+
+// V1DataTarSuffixes is the v1 payload compression priority order. zstd has
+// the highest priority; the remaining suffixes keep the original xz/gz/bz2 order.
+var V1DataTarSuffixes = []string{"zst", "xz", "gz", "bz2"}
+
+// V1HookNames lists the scripts supported by the v1 .flp format.
+var V1HookNames = []string{
+	"pre_install",
+	"post_install",
+	"pre_remove",
+	"post_remove",
+	"pre_purge",
+	"post_purge",
+	"pre_upgrade",
+	"post_upgrade",
+}
 
 var (
 	magicZstd = []byte{0x28, 0xb5, 0x2f, 0xfd}
@@ -30,34 +52,36 @@ var (
 	magicXZ   = []byte{0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00}
 )
 
-type OptDepend struct {
-	Pkg    string `json:"pkg"`
-	Reason string `json:"reason"`
+type Meta struct {
+	MetaVersion int      `json:"meta_version"`
+	Name        string   `json:"name"`
+	Version     string   `json:"version"`
+	Arch        string   `json:"arch"`
+	Description string   `json:"description,omitempty"`
+	Homepage    string   `json:"homepage,omitempty"`
+	License     string   `json:"license,omitempty"`
+	Builder     string   `json:"builder,omitempty"`
+	Depends     []string `json:"depends"`
+	Conflicts   []string `json:"conflicts"`
+	Backup      []string `json:"backup"`
+	InstallSize int64    `json:"install_size"`
 }
 
-type Meta struct {
-	MetaVersion int         `json:"meta_version"`
-	Name        string      `json:"name"`
-	Version     string      `json:"version"`
-	Release     int         `json:"release"`
-	Arch        string      `json:"arch"`
-	Description string      `json:"description,omitempty"`
-	Homepage    string      `json:"homepage,omitempty"`
-	Licenses    []string    `json:"licenses"`
-	Tags        []string    `json:"tags"`
-	Builder     string      `json:"builder,omitempty"`
-	BuildTime   int64       `json:"build_time"`
-	InstallSize int64       `json:"install_size"`
-	Essential   bool        `json:"essential"`
-	MultiArch   string      `json:"multi_arch"`
-	Impact      string      `json:"impact"`
-	Depends     []string    `json:"depends"`
-	OptDepends  []OptDepend `json:"optdepends,omitempty"`
-	Provides    []string    `json:"provides"`
-	Conflicts   []string    `json:"conflicts"`
-	Replaces    []string    `json:"replaces"`
-	Backup      []string    `json:"backup"`
-	Notices     []string    `json:"notices,omitempty"`
+// V1Meta is the on-disk package.json format used by v1 .flp archives and
+// Packages.xz repository indexes.
+type V1Meta struct {
+	MetaVersion  int               `json:"meta_version"`
+	Name         string            `json:"name"`
+	Version      string            `json:"version"`
+	Architecture string            `json:"architecture"`
+	Description  string            `json:"description"`
+	License      string            `json:"license"`
+	Licence      string            `json:"licence"`
+	Builder      string            `json:"builder"`
+	Homepage     string            `json:"homepage"`
+	Dependencies map[string]string `json:"dependencies"`
+	Breaks       map[string]string `json:"breaks"`
+	Break        map[string]string `json:"break"`
 }
 
 type ManifestEntry struct {
@@ -72,11 +96,50 @@ type ManifestEntry struct {
 }
 
 type PackageInfo struct {
-	Meta       Meta
-	RawMeta    string
-	Files      []ManifestEntry
-	PostCommit string
-	ArchiveSHA string
+	Meta         Meta
+	RawMeta      string
+	Files        []ManifestEntry
+	Hooks        map[string]string
+	PayloadEntry string // selected v1 data.tar.* member (highest-priority compression)
+}
+
+// NormalizeEntryName converts a tar member name into a clean relative path.
+func NormalizeEntryName(name string) string {
+	name = strings.ReplaceAll(name, "\\", "/")
+	for strings.HasPrefix(name, "./") {
+		name = name[2:]
+	}
+	return strings.TrimPrefix(name, "/")
+}
+
+// IsV1HookName reports whether name is one of the v1 lifecycle hooks.
+func IsV1HookName(name string) bool {
+	for _, h := range V1HookNames {
+		if h == name {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDataTarEntry reports whether name is a v1 payload archive (data.tar or
+// data.tar.xz / .gz / .bz2 / .zst).
+func IsDataTarEntry(name string) bool {
+	return v1DataTarRank(name) >= 0
+}
+
+// v1DataTarRank returns the selection priority of a v1 payload entry (lower is
+// preferred). An uncompressed data.tar is the lowest-priority fallback.
+func v1DataTarRank(name string) int {
+	for i, suffix := range V1DataTarSuffixes {
+		if name == DataTarPrefix+"."+suffix {
+			return i
+		}
+	}
+	if name == DataTarPrefix {
+		return len(V1DataTarSuffixes)
+	}
+	return -1
 }
 
 func OpenDecompressor(r io.Reader) (io.ReadCloser, error) {
@@ -118,13 +181,9 @@ func HashFile(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// ReadPackageInfo reads .FLP/meta.json, .FLP/files.tsv, and optional .FLP/post_commit from archive head.
+// ReadPackageInfo reads metadata (and, for v1 archives, the payload manifest,
+// hooks and prevent_file) without extracting the package onto the filesystem.
 func ReadPackageInfo(flpPath string) (*PackageInfo, error) {
-	sha, err := HashFile(flpPath)
-	if err != nil {
-		return nil, err
-	}
-
 	f, err := os.Open(flpPath)
 	if err != nil {
 		return nil, err
@@ -138,10 +197,12 @@ func ReadPackageInfo(flpPath string) (*PackageInfo, error) {
 	defer dec.Close()
 
 	tr := tar.NewReader(dec)
-	info := &PackageInfo{ArchiveSHA: sha}
-	gotMeta := false
+	info := &PackageInfo{}
+	var v1Meta *V1Meta
+	var preventRaw string
+	bestPayloadRank := -1
 
-	for i := 0; i < 4; i++ {
+	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
@@ -149,84 +210,445 @@ func ReadPackageInfo(flpPath string) (*PackageInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		switch hdr.Name {
-		case MetaEntryPath:
+		name := NormalizeEntryName(hdr.Name)
+
+		switch {
+		case name == V1MetaEntryPath:
 			raw, err := io.ReadAll(tr)
 			if err != nil {
 				return nil, err
 			}
-			if err := json.Unmarshal(raw, &info.Meta); err != nil {
-				return nil, fmt.Errorf("parse %s: %w", MetaEntryPath, err)
+			var vm V1Meta
+			if err := json.Unmarshal(raw, &vm); err != nil {
+				return nil, fmt.Errorf("parse %s: %w", V1MetaEntryPath, err)
 			}
-			if info.Meta.MultiArch == "" {
-				info.Meta.MultiArch = "none"
+			if vm.MetaVersion != 0 && vm.MetaVersion != 1 {
+				return nil, fmt.Errorf("unsupported v1 meta_version: %d", vm.MetaVersion)
 			}
-			if info.Meta.Impact == "" {
-				info.Meta.Impact = "none"
-			}
-			if info.Meta.Release <= 0 {
-				info.Meta.Release = 1
-			}
-			info.RawMeta = string(raw)
-			gotMeta = true
-		case FilesEntryPath:
+			v1Meta = &vm
+		case name == PreventFileEntry:
 			raw, err := io.ReadAll(tr)
 			if err != nil {
 				return nil, err
 			}
-			info.Files = parseFilesTSV(string(raw))
-		case PostCommitEntryPath:
+			preventRaw = string(raw)
+		case IsV1HookName(name):
 			raw, err := io.ReadAll(tr)
 			if err != nil {
 				return nil, err
 			}
-			info.PostCommit = string(raw)
-		default:
-			if gotMeta {
-				return info, nil
+			if info.Hooks == nil {
+				info.Hooks = make(map[string]string)
 			}
+			info.Hooks[name] = string(raw)
+		case IsDataTarEntry(name):
+			rank := v1DataTarRank(name)
+			if bestPayloadRank >= 0 && rank >= bestPayloadRank {
+				continue
+			}
+			files, err := readPayloadManifest(tr)
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", name, err)
+			}
+			info.Files = files
+			info.PayloadEntry = name
+			bestPayloadRank = rank
 		}
 	}
 
-	if !gotMeta {
-		return nil, fmt.Errorf("%s not found in %s", MetaEntryPath, flpPath)
+	if v1Meta == nil {
+		return nil, fmt.Errorf("%s not found in %s", V1MetaEntryPath, flpPath)
 	}
+	info.Meta = v1Meta.ToMeta()
+	info.Meta.Backup = intersectPreventFiles(ParsePreventFile(preventRaw), info.Files)
+	if info.Hooks == nil {
+		info.Hooks = make(map[string]string)
+	}
+	var installSize int64
+	for _, f := range info.Files {
+		if f.Type == "reg" {
+			installSize += f.Size
+		}
+	}
+	info.Meta.InstallSize = installSize
+	raw, err := json.Marshal(info.Meta)
+	if err != nil {
+		return nil, err
+	}
+	info.RawMeta = string(raw)
 	return info, nil
 }
 
-func parseFilesTSV(tsv string) []ManifestEntry {
-	var out []ManifestEntry
-	for _, line := range strings.Split(tsv, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
+// intersectPreventFiles keeps only prevent_file entries that are actually
+// released by this package, so stale prevent_file entries are never recorded.
+func intersectPreventFiles(prevent []string, files []ManifestEntry) []string {
+	if len(prevent) == 0 {
+		return []string{}
+	}
+	released := make(map[string]bool, len(files))
+	for _, f := range files {
+		if f.Type != "dir" {
+			released[f.Path] = true
 		}
-		cols := strings.Split(line, "\t")
-		if len(cols) < 8 {
-			continue
+	}
+	out := make([]string, 0, len(prevent))
+	for _, p := range prevent {
+		if released[p] {
+			out = append(out, p)
 		}
-		mode, _ := strconv.ParseInt(cols[2], 8, 64)
-		uid, _ := strconv.Atoi(cols[3])
-		gid, _ := strconv.Atoi(cols[4])
-		size, _ := strconv.ParseInt(cols[5], 10, 64)
-		sha := cols[6]
-		if sha == "-" {
-			sha = ""
-		}
-		lnk := cols[7]
-		if lnk == "-" {
-			lnk = ""
-		}
-		out = append(out, ManifestEntry{
-			Path:       cols[0],
-			Type:       cols[1],
-			Mode:       mode,
-			UID:        uid,
-			GID:        gid,
-			Size:       size,
-			SHA256:     sha,
-			LinkTarget: lnk,
-		})
 	}
 	return out
+}
+
+// readPayloadManifest streams a (possibly compressed) data.tar and returns a
+// file manifest with leading-slash paths and per-file SHA-256 digests.
+func readPayloadManifest(r io.Reader) ([]ManifestEntry, error) {
+	dec, err := OpenDecompressor(r)
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+
+	tr := tar.NewReader(dec)
+	var out []ManifestEntry
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		p, ok, err := manifestPath(hdr.Name)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		entry := ManifestEntry{
+			Path: p,
+			Mode: int64(hdr.Mode),
+			UID:  hdr.Uid,
+			GID:  hdr.Gid,
+			Size: hdr.Size,
+		}
+		switch hdr.Typeflag {
+		case tar.TypeReg, tar.TypeRegA:
+			entry.Type = "reg"
+		case tar.TypeDir:
+			entry.Type = "dir"
+			entry.Size = 0
+		case tar.TypeSymlink:
+			entry.Type = "sym"
+			entry.Size = 0
+			entry.LinkTarget = hdr.Linkname
+		case tar.TypeLink:
+			entry.Type = "lnk"
+			entry.Size = 0
+			entry.LinkTarget = strings.TrimPrefix(NormalizeEntryName(hdr.Linkname), "/")
+		case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
+			// Device nodes and FIFOs are not supported by the manifest model.
+			continue
+		default:
+			continue
+		}
+		if entry.Type == "reg" {
+			h := sha256.New()
+			if _, err := io.Copy(h, tr); err != nil {
+				return nil, err
+			}
+			entry.SHA256 = hex.EncodeToString(h.Sum(nil))
+		}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
+func manifestPath(name string) (string, bool, error) {
+	n := NormalizeEntryName(name)
+	if n == "" {
+		return "", false, nil
+	}
+	clean := path.Clean(n)
+	if clean == "." {
+		return "", false, nil
+	}
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", false, fmt.Errorf("illegal path in archive: %s", name)
+	}
+	return "/" + clean, true, nil
+}
+
+// ParsePreventFile parses a v1 prevent_file entry. It accepts the three
+// historical textual formats: a JSON array, a JSON string, or one path per line.
+func ParsePreventFile(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return []string{}
+	}
+	var data any
+	if err := json.Unmarshal([]byte(raw), &data); err == nil {
+		var items []string
+		switch v := data.(type) {
+		case []any:
+			for _, item := range v {
+				items = append(items, fmt.Sprint(item))
+			}
+		case string:
+			items = strings.Split(v, "\n")
+		}
+		return normalizePreventPaths(items)
+	}
+	return normalizePreventPaths(strings.Split(raw, "\n"))
+}
+
+func normalizePreventPaths(items []string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		n := NormalizeEntryName(strings.TrimSpace(item))
+		if n == "" {
+			continue
+		}
+		clean := path.Clean(n)
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+			continue
+		}
+		p := "/" + clean
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// ToMeta converts v1 package metadata into the internal representation.
+func (v *V1Meta) ToMeta() Meta {
+	license := v.License
+	if license == "" {
+		license = v.Licence
+	}
+	breaks := v.Breaks
+	if breaks == nil {
+		breaks = v.Break
+	}
+	return Meta{
+		MetaVersion: 1,
+		Name:        v.Name,
+		Version:     v.Version,
+		Arch:        v.Architecture,
+		Description: v.Description,
+		Homepage:    v.Homepage,
+		License:     license,
+		Builder:     v.Builder,
+		Depends:     v1DependencyStrings(v.Dependencies),
+		Conflicts:   v1ConflictStrings(breaks),
+		Backup:      []string{},
+	}
+}
+
+func v1DependencyStrings(deps map[string]string) []string {
+	if len(deps) == 0 {
+		return []string{}
+	}
+	names := make([]string, 0, len(deps))
+	for name := range deps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		alternatives := strings.Split(deps[name], "||")
+		parts := make([]string, 0, len(alternatives))
+		for _, alt := range alternatives {
+			specs := translateV1Tokens(alt)
+			if len(specs) == 0 {
+				parts = append(parts, name)
+			} else {
+				parts = append(parts, name+strings.Join(specs, " "))
+			}
+		}
+		out = append(out, strings.Join(parts, "|"))
+	}
+	return out
+}
+
+func v1ConflictStrings(deps map[string]string) []string {
+	if len(deps) == 0 {
+		return []string{}
+	}
+	names := make([]string, 0, len(deps))
+	for name := range deps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		// The solver models a single constraint per conflict target, so use the
+		// first non-empty OR alternative.
+		alternatives := strings.Split(deps[name], "||")
+		var chosen string
+		for _, alt := range alternatives {
+			if strings.TrimSpace(alt) != "" {
+				chosen = alt
+				break
+			}
+		}
+		specs := translateV1Tokens(chosen)
+		if len(specs) == 0 {
+			out = append(out, name)
+		} else {
+			out = append(out, name+strings.Join(specs, " "))
+		}
+	}
+	return out
+}
+
+// translateV1Tokens converts the v1/packaging constraint syntax to operators
+// understood by libsolver (which implements RPM-style EVR comparisons).
+func translateV1Tokens(pattern string) []string {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return nil
+	}
+	tokens := strings.FieldsFunc(pattern, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n'
+	})
+	var out []string
+	for _, tok := range tokens {
+		tok = strings.TrimSpace(tok)
+		switch strings.ToLower(tok) {
+		case "", "*", "x":
+			continue
+		}
+		if strings.HasPrefix(tok, "^") || strings.HasPrefix(tok, "~") {
+			op := tok[0]
+			raw := tok[1:]
+			major, minor, micro, ok := numericVersionParts(raw)
+			if !ok {
+				out = append(out, "=="+raw)
+				continue
+			}
+			var upper string
+			if op == '^' {
+				switch {
+				case major > 0:
+					upper = fmt.Sprintf("%d.0.0", major+1)
+				case minor > 0:
+					upper = fmt.Sprintf("0.%d.0", minor+1)
+				default:
+					upper = fmt.Sprintf("0.0.%d", micro+1)
+				}
+			} else if strings.Contains(raw, ".") {
+				upper = nextVersionPart(major, minor, micro, 1)
+			} else {
+				upper = nextVersionPart(major, minor, micro, 0)
+			}
+			out = append(out, ">="+raw, "<"+upper)
+			continue
+		}
+		if hasWildcardPart(tok) {
+			parts := strings.Split(tok, ".")
+			idx := -1
+			for i, part := range parts {
+				l := strings.ToLower(part)
+				if l == "x" || l == "*" {
+					idx = i
+					break
+				}
+			}
+			if idx <= 0 {
+				continue
+			}
+			prefix := parts[:idx]
+			lower := make([]int, 3)
+			for i := 0; i < len(prefix) && i < 3; i++ {
+				lower[i] = mustAtoi(prefix, i)
+			}
+			upper := append([]int(nil), lower...)
+			upperLen := len(prefix)
+			if upperLen > 3 {
+				upperLen = 3
+			}
+			if upperLen > 0 {
+				upper[upperLen-1]++
+				for i := upperLen; i < 3; i++ {
+					upper[i] = 0
+				}
+			}
+			out = append(out, fmt.Sprintf(">=%d.%d.%d", lower[0], lower[1], lower[2]), fmt.Sprintf("<%d.%d.%d", upper[0], upper[1], upper[2]))
+			continue
+		}
+		switch {
+		case strings.HasPrefix(tok, ">="), strings.HasPrefix(tok, "<="),
+			strings.HasPrefix(tok, "=="), strings.HasPrefix(tok, "!="),
+			strings.HasPrefix(tok, ">"), strings.HasPrefix(tok, "<"),
+			strings.HasPrefix(tok, "="):
+			out = append(out, tok)
+		default:
+			out = append(out, "=="+tok)
+		}
+	}
+	return out
+}
+
+func hasWildcardPart(tok string) bool {
+	for _, part := range strings.Split(tok, ".") {
+		l := strings.ToLower(part)
+		if l == "x" || l == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+func numericVersionParts(raw string) (major, minor, micro int, ok bool) {
+	parts := strings.Split(raw, ".")
+	if len(parts) == 0 {
+		return 0, 0, 0, false
+	}
+	vals := make([]int, 3)
+	for i := 0; i < 3; i++ {
+		if i >= len(parts) {
+			break
+		}
+		digits := leadingDigits(parts[i])
+		if digits == "" {
+			return 0, 0, 0, false
+		}
+		n, err := strconv.Atoi(digits)
+		if err != nil {
+			return 0, 0, 0, false
+		}
+		vals[i] = n
+	}
+	return vals[0], vals[1], vals[2], true
+}
+
+func leadingDigits(s string) string {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	return s[:i]
+}
+
+func nextVersionPart(major, minor, micro, index int) string {
+	vals := []int{major, minor, micro}
+	vals[index]++
+	for i := index + 1; i < len(vals); i++ {
+		vals[i] = 0
+	}
+	return fmt.Sprintf("%d.%d.%d", vals[0], vals[1], vals[2])
+}
+
+func mustAtoi(parts []string, i int) int {
+	if i >= len(parts) {
+		return 0
+	}
+	n, _ := strconv.Atoi(leadingDigits(parts[i]))
+	return n
 }

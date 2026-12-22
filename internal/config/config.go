@@ -1,7 +1,8 @@
 package config
 
 import (
-	"bytes"
+	"bufio"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,17 +13,9 @@ import (
 )
 
 type Config struct {
-	RootDir       string       `toml:"-"`
-	CacheDir      string       `toml:"cache_dir"`
-	OfflinePolicy string       `toml:"offline_policy"` // auto | always | never
-	FetchCommands bool         `toml:"fetch_commands"`
-	Arches        []string     `toml:"arches"`
-	Cache         CacheConfig  `toml:"cache"`
-	Download      DownloadConf `toml:"download"`
-}
-
-type CacheConfig struct {
-	KeepVersions int `toml:"keep_versions"`
+	RootDir  string       `toml:"-"`
+	CacheDir string       `toml:"cache_dir"`
+	Download DownloadConf `toml:"download"`
 }
 
 type DownloadConf struct {
@@ -32,26 +25,11 @@ type DownloadConf struct {
 }
 
 type RepoConfig struct {
-	Name        string   `toml:"name"`
-	Channel     string   `toml:"channel"`
-	Priority    int      `toml:"priority"`
-	Enabled     bool     `toml:"enabled"`
-	Arches      []string `toml:"arches"`
-	GPGKey      string   `toml:"gpg_key"`
-	MirrorGroup string   `toml:"mirror_group"`
-	Mirrors     []string `toml:"mirrors"`
-}
-
-type MirrorEntry struct {
-	Name    string `toml:"name"`
-	Region  string `toml:"region"`
-	URL     string `toml:"url"`
-	Enabled bool   `toml:"enabled"`
-}
-
-type MirrorGroup struct {
-	Name    string        `toml:"name"`
-	Mirrors []MirrorEntry `toml:"mirrors"`
+	Name     string
+	Priority int
+	Enabled  bool
+	Arches   []string
+	Mirrors  []string
 }
 
 func Default(rootDir string) *Config {
@@ -63,13 +41,9 @@ func Default(rootDir string) *Config {
 		}
 	}
 	return &Config{
-		RootDir:       rootDir,
-		CacheDir:      filepath.Join(rootDir, "var", "cache", "fmpm"),
-		OfflinePolicy: "auto",
-		FetchCommands: true,
-		Arches:        []string{"x86_64", "i386"},
-		Cache:         CacheConfig{KeepVersions: 2},
-		Download:      DownloadConf{Concurrency: 4, TimeoutSec: 30},
+		RootDir:  rootDir,
+		CacheDir: filepath.Join(rootDir, "var", "cache", "fmpm"),
+		Download: DownloadConf{Concurrency: 4, TimeoutSec: 30},
 	}
 }
 
@@ -90,9 +64,6 @@ func Load(rootDir string) (*Config, error) {
 	if cfg.CacheDir == "" {
 		cfg.CacheDir = filepath.Join(cfg.RootDir, "var", "cache", "fmpm")
 	}
-	if cfg.OfflinePolicy == "" {
-		cfg.OfflinePolicy = "auto"
-	}
 	if cfg.Download.Concurrency <= 0 {
 		cfg.Download.Concurrency = 4
 	}
@@ -103,7 +74,27 @@ func Load(rootDir string) (*Config, error) {
 }
 
 func (c *Config) DBPath() string {
-	return filepath.Join(c.RootDir, "var", "lib", "fmpm", "fmpm.db")
+	return filepath.Join(c.RootDir, "var", "lib", "fmpm", "packages.db")
+}
+
+// InfoDir stores per-package list/conffiles/sha256s and lifecycle hooks.
+func (c *Config) InfoDir() string {
+	return filepath.Join(c.RootDir, "var", "lib", "fmpm", "info")
+}
+
+// RepoListsDir stores the downloaded v1 repository indexes as JSON files.
+func (c *Config) RepoListsDir() string {
+	return filepath.Join(c.RootDir, "var", "lib", "fmpm", "lists")
+}
+
+// HistoryLogPath stores transaction and file-release history as JSON lines.
+func (c *Config) HistoryLogPath() string {
+	return filepath.Join(c.RootDir, "var", "lib", "fmpm", "history.log")
+}
+
+// PendingTriggersPath stores the pending trigger queue, one name per line.
+func (c *Config) PendingTriggersPath() string {
+	return filepath.Join(c.RootDir, "var", "lib", "fmpm", "pending_triggers")
 }
 
 func (c *Config) LockPath() string {
@@ -114,24 +105,18 @@ func (c *Config) JournalPath() string {
 	return filepath.Join(c.RootDir, "var", "lib", "fmpm", "journal.json")
 }
 
-func (c *Config) OfflinePlanPath() string {
-	return filepath.Join(c.RootDir, "var", "lib", "fmpm", "offline-plan.json")
-}
-
 func (c *Config) TriggersDir() string {
 	return filepath.Join(c.RootDir, "usr", "lib", "fmpm", "triggers")
 }
 
-func (c *Config) ReposDir() string {
-	return filepath.Join(c.RootDir, "etc", "fmpm", "repos.d")
+// SourcesListPath is the v1-style sources.list path.
+func (c *Config) SourcesListPath() string {
+	return filepath.Join(c.RootDir, "etc", "fmpm", "sources.list")
 }
 
-func (c *Config) MirrorsDir() string {
-	return filepath.Join(c.RootDir, "etc", "fmpm", "mirrors")
-}
-
-func (c *Config) KeysDir() string {
-	return filepath.Join(c.RootDir, "etc", "fmpm", "keys")
+// KeyringsDir is the v1-style OpenPGP keyring directory.
+func (c *Config) KeyringsDir() string {
+	return filepath.Join(c.RootDir, "etc", "fmpm", "keyrings")
 }
 
 // IsCustomRoot reports whether fmpm is targeting a chroot / empty-root directory instead of live "/".
@@ -140,74 +125,50 @@ func (c *Config) IsCustomRoot() bool {
 	return cleaned != "/" && cleaned != ""
 }
 
-// ShouldUseOffline determines whether a transaction with maxImpact should be staged for @sre offline update.
-func (c *Config) ShouldUseOffline(maxImpact string, forceOffline, forceOnline bool) bool {
-	if forceOnline || c.IsCustomRoot() {
-		return false
-	}
-	if forceOffline {
-		return true
-	}
-	if maxImpact != "critical_runtime" {
-		return false
-	}
-	switch c.OfflinePolicy {
-	case "always":
-		return true
-	case "never":
-		return false
-	default: // "auto": use @sre offline updates on interactive desktops, avoid kicking SSH/containers offline
-		if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" {
-			return false
-		}
-		if _, err := os.Stat("/.dockerenv"); err == nil {
-			return false
-		}
-		if _, err := os.Stat("/run/.containerenv"); err == nil {
-			return false
-		}
-		return os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" || os.Getenv("XDG_SESSION_TYPE") != ""
-	}
-}
-
+// LoadRepos reads the v1-style sources.list. Each non-comment line is
+// "<base-url> <source-name>"; the index lives at
+// <base-url>/packages/<source-name>/<arch>/Packages.xz.
 func (c *Config) LoadRepos() ([]RepoConfig, error) {
-	entries, err := os.ReadDir(c.ReposDir())
+	f, err := os.Open(c.SourcesListPath())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
 		return nil, err
 	}
+	defer f.Close()
+
 	var repos []RepoConfig
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".toml") {
+	seen := make(map[string]bool)
+	scanner := bufio.NewScanner(f)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(c.ReposDir(), e.Name()))
-		if err != nil {
-			return nil, err
+		fields := strings.Fields(line)
+		if len(fields) < 2 || seen[fields[1]] {
+			continue
 		}
-		var rc RepoConfig
-		rc.Priority = 50
-		rc.Enabled = true
-		if _, err := toml.Decode(string(raw), &rc); err != nil {
-			return nil, fmt.Errorf("parse repo %s: %w", e.Name(), err)
+		seen[fields[1]] = true
+		priority := 50 - len(repos)
+		if priority < 1 {
+			priority = 1
 		}
-		if rc.MirrorGroup != "" && len(rc.Mirrors) == 0 {
-			if mg, err := c.LoadMirrorGroup(rc.MirrorGroup); err == nil {
-				for _, m := range mg.Mirrors {
-					if m.Enabled && m.URL != "" {
-						rc.Mirrors = append(rc.Mirrors, m.URL)
-					}
-				}
-			}
-		}
-		if len(rc.Arches) == 0 {
-			rc.Arches = c.Arches
-		}
-		repos = append(repos, rc)
+		repos = append(repos, RepoConfig{
+			Name:     fields[1],
+			Priority: priority,
+			Enabled:  true,
+			Arches:   c.v1Arches(),
+			Mirrors:  []string{fields[0]},
+		})
 	}
-	sort.Slice(repos, func(i, j int) bool {
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(repos, func(i, j int) bool {
 		if repos[i].Priority != repos[j].Priority {
 			return repos[i].Priority > repos[j].Priority
 		}
@@ -216,34 +177,16 @@ func (c *Config) LoadRepos() ([]RepoConfig, error) {
 	return repos, nil
 }
 
-func (c *Config) LoadMirrorGroup(name string) (*MirrorGroup, error) {
-	path := filepath.Join(c.MirrorsDir(), name+".toml")
+// v1Arches reads the v1 architecture list (/var/lib/fmpm/architectures).
+// The v1 client defaults to x86_64 when that file is absent.
+func (c *Config) v1Arches() []string {
+	path := filepath.Join(c.RootDir, "var", "lib", "fmpm", "architectures")
 	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
+	if err == nil {
+		var arches []string
+		if json.Unmarshal(raw, &arches) == nil && len(arches) > 0 {
+			return arches
+		}
 	}
-	var mg MirrorGroup
-	if _, err := toml.Decode(string(raw), &mg); err != nil {
-		return nil, err
-	}
-	if mg.Name == "" {
-		mg.Name = name
-	}
-	return &mg, nil
-}
-
-func (c *Config) SaveMirrorGroup(mg *MirrorGroup) error {
-	if err := os.MkdirAll(c.MirrorsDir(), 0755); err != nil {
-		return err
-	}
-	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(mg); err != nil {
-		return err
-	}
-	path := filepath.Join(c.MirrorsDir(), mg.Name+".toml")
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return []string{"x86_64"}
 }

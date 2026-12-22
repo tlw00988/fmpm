@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/flmpst/fmpm/internal/config"
 	"github.com/flmpst/fmpm/internal/db"
 	"github.com/flmpst/fmpm/internal/downloader"
 	"github.com/flmpst/fmpm/internal/i18n"
+	"github.com/flmpst/fmpm/internal/repo"
 	"github.com/flmpst/fmpm/internal/solverbridge"
 	"github.com/flmpst/fmpm/internal/tx"
 	"github.com/flmpst/libsolver"
@@ -24,8 +26,6 @@ func cmdInstall(rootDir string, args []string) int {
 	dryRun := fs.Bool("dry-run", false, "Print resolved plan without executing")
 	overwrite := fs.Bool("overwrite", false, "Overwrite untracked files on disk")
 	dbOnly := fs.Bool("db-only", false, "Record in DB without writing files")
-	forceOnline := fs.Bool("force-online", false, "Apply online even for critical_runtime packages")
-	forceOffline := fs.Bool("offline", false, "Stage transaction for @sre offline update")
 	allowRemove := fs.Bool("allow-remove", false, "Allow removing protected packages to resolve conflicts")
 	allowVendor := fs.Bool("allow-vendor-change", false, "Allow switching repository vendor")
 	_ = fs.Parse(args)
@@ -45,11 +45,9 @@ func cmdInstall(rootDir string, args []string) int {
 	}
 	if allFUR {
 		return installFURTargets(*rootFlag, fs.Args(), tx.InstallOptions{
-			Overwrite:    *overwrite,
-			DBOnly:       *dbOnly,
-			Manual:       true,
-			ForceOnline:  *forceOnline,
-			ForceOffline: *forceOffline,
+			Overwrite: *overwrite,
+			DBOnly:    *dbOnly,
+			Manual:    true,
 		})
 	}
 
@@ -65,11 +63,9 @@ func cmdInstall(rootDir string, args []string) int {
 	}
 	if allLocal {
 		return executeLocalPaths(*rootFlag, fs.Args(), tx.InstallOptions{
-			Overwrite:    *overwrite,
-			DBOnly:       *dbOnly,
-			Manual:       true,
-			ForceOnline:  *forceOnline,
-			ForceOffline: *forceOffline,
+			Overwrite: *overwrite,
+			DBOnly:    *dbOnly,
+			Manual:    true,
 		})
 	}
 
@@ -97,7 +93,7 @@ func cmdInstall(rootDir string, args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	return executeSolverPlan(cfg, database, out, remoteIdx, requestedNames, *yes, *dryRun, *overwrite, *forceOnline, *forceOffline)
+	return executeSolverPlan(cfg, database, out, remoteIdx, requestedNames, *yes, *dryRun, *overwrite)
 }
 
 func cmdUpgrade(rootDir string, args []string) int {
@@ -106,8 +102,6 @@ func cmdUpgrade(rootDir string, args []string) int {
 	yes := fs.Bool("y", false, "Skip confirmation prompt")
 	dryRun := fs.Bool("dry-run", false, "Print resolved plan without executing")
 	overwrite := fs.Bool("overwrite", false, "Overwrite untracked files on disk")
-	forceOnline := fs.Bool("force-online", false, "Apply online even for critical_runtime packages")
-	forceOffline := fs.Bool("offline", false, "Stage transaction for @sre offline update")
 	allowRemove := fs.Bool("allow-remove", false, "Allow removing protected packages")
 	allowVendor := fs.Bool("allow-vendor-change", false, "Allow switching repository vendor")
 	_ = fs.Parse(args)
@@ -125,7 +119,7 @@ func cmdUpgrade(rootDir string, args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	return executeSolverPlan(cfg, database, out, remoteIdx, nil, *yes, *dryRun, *overwrite, *forceOnline, *forceOffline)
+	return executeSolverPlan(cfg, database, out, remoteIdx, nil, *yes, *dryRun, *overwrite)
 }
 
 func cmdRemove(rootDir string, args []string) int {
@@ -147,6 +141,13 @@ func cmdRemove(rootDir string, args []string) int {
 	}
 	defer database.Close()
 
+	for _, raw := range fs.Args() {
+		if p, err := findPackage(database, raw); err == nil && p.Status == "config-files" {
+			fmt.Fprintf(os.Stderr, "error: %s:%s is in config-files state; use fmpm purge\n", p.Name, p.Arch)
+			return 1
+		}
+	}
+
 	var targets []libsolver.Target
 	for _, raw := range fs.Args() {
 		targets = append(targets, libsolver.Target{Name: raw, Action: libsolver.ActionRemove})
@@ -158,7 +159,7 @@ func cmdRemove(rootDir string, args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	return executeSolverPlan(cfg, database, out, remoteIdx, nil, *yes, *dryRun, false, true, false)
+	return executeSolverPlan(cfg, database, out, remoteIdx, nil, *yes, *dryRun, false)
 }
 
 func cmdAutoremove(rootDir string, args []string) int {
@@ -200,7 +201,10 @@ func cmdAutoremove(rootDir string, args []string) int {
 		return 0
 	}
 
-	if _, err := tx.NewEngine(cfg, database).RemovePackages(rmTargets); err != nil {
+	bar, progressFn := newTxProgress("自动清理软件包")
+	err = tx.NewEngine(cfg, database).RemovePackagesWithOptions(rmTargets, tx.RemoveOptions{Progress: progressFn})
+	bar.Done()
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "autoremove failed: %v\n", err)
 		return 1
 	}
@@ -213,66 +217,88 @@ func cmdSearch(rootDir string, args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: fmpm search <query>")
 		return 1
 	}
-	_, database, err := openEnv(rootDir)
+	cfg, err := config.Load(rootDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	defer database.Close()
-
-	q := "%" + strings.ToLower(args[0]) + "%"
-	rows, err := database.Conn().Query(`
-		SELECT repo, name, arch, version, release, meta_json
-		FROM repo_packages
-		WHERE lower(name) LIKE ? OR lower(meta_json) LIKE ?
-		ORDER BY name, version DESC LIMIT 50
-	`, q, q)
+	loaded, err := repo.LoadAllPackages(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	defer rows.Close()
-
-	count := 0
-	for rows.Next() {
-		var repoName, name, arch, ver, metaJSON string
-		var rel int
-		if err := rows.Scan(&repoName, &name, &arch, &ver, &rel, &metaJSON); err == nil {
-			fmt.Printf("%s/%s:%s %s-%d\n", repoName, name, arch, ver, rel)
-			count++
+	q := strings.ToLower(args[0])
+	type hit struct {
+		repo, name, arch, version, description string
+	}
+	var hits []hit
+	seen := make(map[string]bool)
+	for _, lp := range loaded {
+		if !strings.Contains(strings.ToLower(lp.Name), q) && !strings.Contains(strings.ToLower(lp.Meta.Description), q) {
+			continue
 		}
+		key := lp.Repo + "\x00" + lp.Name + "\x00" + lp.Arch + "\x00" + lp.Version
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		hits = append(hits, hit{repo: lp.Repo, name: lp.Name, arch: lp.Arch, version: lp.Version, description: lp.Meta.Description})
 	}
-	if count == 0 {
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].name != hits[j].name {
+			return hits[i].name < hits[j].name
+		}
+		if c := libsolver.CompareEVR(hits[i].version, hits[j].version); c != 0 {
+			return c > 0
+		}
+		return hits[i].repo < hits[j].repo
+	})
+	if len(hits) > 50 {
+		hits = hits[:50]
+	}
+	if len(hits) == 0 {
 		fmt.Println("No matching packages found.")
+		return 0
+	}
+	for _, h := range hits {
+		fmt.Printf("%s/%s:%s %s\n", h.repo, h.name, h.arch, h.version)
 	}
 	return 0
 }
 
 func cmdInfo(rootDir string, args []string) int {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: fmpm info <pkg>")
+		fmt.Fprintln(os.Stderr, "usage: fmpm info <pkg[:arch]>")
 		return 1
 	}
-	_, database, err := openEnv(rootDir)
+	cfg, err := config.Load(rootDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	defer database.Close()
-
-	var repoName, name, arch, ver, metaJSON string
-	var rel int
-	var size int64
-	err = database.Conn().QueryRow(`
-		SELECT repo, name, arch, version, release, install_size, meta_json
-		FROM repo_packages WHERE name = ? ORDER BY version DESC LIMIT 1
-	`, args[0]).Scan(&repoName, &name, &arch, &ver, &rel, &size, &metaJSON)
+	name, arch := splitPkgArg(args[0])
+	loaded, err := repo.LoadAllPackages(cfg)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	var best *repo.LoadedPackage
+	for i := range loaded {
+		lp := &loaded[i]
+		if lp.Name != name || (arch != "" && lp.Arch != arch) {
+			continue
+		}
+		if best == nil || libsolver.CompareEVR(lp.Version, best.Version) > 0 ||
+			(libsolver.CompareEVR(lp.Version, best.Version) == 0 && lp.Priority > best.Priority) {
+			best = lp
+		}
+	}
+	if best == nil {
 		fmt.Fprintf(os.Stderr, "package %q not found in synced repositories\n", args[0])
 		return 1
 	}
-	fmt.Printf("Name:         %s\nArch:         %s\nVersion:      %s-%d\nRepository:   %s\nInstall Size: %d bytes\n",
-		name, arch, ver, rel, repoName, size)
+	fmt.Printf("Name:         %s\nArch:         %s\nVersion:      %s\nRepository:   %s\nInstall Size: %d bytes\n",
+		best.Name, best.Arch, best.Version, best.Repo, best.Meta.InstallSize)
 	return 0
 }
 
@@ -282,7 +308,7 @@ func executeSolverPlan(
 	out libsolver.OutputData,
 	remoteIdx map[string]solverbridge.RemoteRecord,
 	requestedNames map[string]bool,
-	yes, dryRun, overwrite, forceOnline, forceOffline bool,
+	yes, dryRun, overwrite bool,
 ) int {
 	if out.Status != "SUCCESS" {
 		if out.ConflictReport != nil {
@@ -353,19 +379,22 @@ func executeSolverPlan(
 			}
 			var urls []string
 			for _, m := range rc.Mirrors {
-				urls = append(urls, fmt.Sprintf("%s/%s/%s/%s/%s",
-					strings.TrimRight(m, "/"), rc.Channel, rc.Name, rr.Arch, rr.Filename))
+				urls = append(urls, repo.PackageURL(rc, m, rr.Arch, rr.Filename))
 			}
 			dlItems = append(dlItems, downloader.Item{
 				Name:     rr.Name,
 				Filename: filepath.Base(rr.Filename),
 				URLs:     urls,
 				SHA256:   rr.SHA256,
+				Size:     rr.FileSize,
 			})
 		}
 
 		dl := downloader.New(filepath.Join(cfg.CacheDir, "packages"), cfg.Download.Concurrency, cfg.Download.TimeoutSec)
+		dlBar, dlProgress := newDownloadProgress("下载软件包", dlItems)
+		dl.Progress = dlProgress
 		localPaths, err := dl.DownloadAll(dlItems)
+		dlBar.Done()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "download failed: %v\n", err)
 			return 1
@@ -375,13 +404,14 @@ func executeSolverPlan(
 		for i, p := range localPaths {
 			rec := installs[i]
 			isManual := requestedNames[rec.PackageName]
-			maxImpact, notices, err := eng.InstallLocalArchives([]string{p}, tx.InstallOptions{
-				Overwrite:    overwrite,
-				Manual:       isManual,
-				ForceOnline:  forceOnline,
-				ForceOffline: forceOffline,
-				Repository:   rec.Repository,
+			bar, progressFn := newTxProgress("安装 " + rec.PackageName)
+			notices, err := eng.InstallLocalArchives([]string{p}, tx.InstallOptions{
+				Overwrite:  overwrite,
+				Manual:     isManual,
+				Repository: rec.Repository,
+				Progress:   progressFn,
 			})
+			bar.Done()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "install failed (%s): %v\n", rec.PackageName, err)
 				return 1
@@ -389,17 +419,14 @@ func executeSolverPlan(
 			for _, n := range notices {
 				fmt.Println(n)
 			}
-			switch maxImpact {
-			case libsolver.ImpactReboot:
-				fmt.Println(i18n.T("tx.reboot_required"))
-			case libsolver.ImpactSession:
-				fmt.Println(i18n.T("tx.session_restart"))
-			}
 		}
 	}
 
 	if len(removes) > 0 {
-		if _, err := eng.RemovePackages(removes); err != nil {
+		bar, progressFn := newTxProgress("删除软件包")
+		err := eng.RemovePackagesWithOptions(removes, tx.RemoveOptions{Progress: progressFn})
+		bar.Done()
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "remove failed: %v\n", err)
 			return 1
 		}
@@ -418,19 +445,16 @@ func executeLocalPaths(rootDir string, paths []string, opts tx.InstallOptions) i
 	defer database.Close()
 
 	eng := tx.NewEngine(cfg, database)
-	maxImpact, notices, err := eng.InstallLocalArchives(paths, opts)
+	bar, progressFn := newTxProgress("安装软件包")
+	opts.Progress = progressFn
+	notices, err := eng.InstallLocalArchives(paths, opts)
+	bar.Done()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "transaction failed: %v\n", err)
 		return 1
 	}
 	for _, n := range notices {
 		fmt.Println(n)
-	}
-	switch maxImpact {
-	case libsolver.ImpactReboot:
-		fmt.Println(i18n.T("tx.reboot_required"))
-	case libsolver.ImpactSession:
-		fmt.Println(i18n.T("tx.session_restart"))
 	}
 	fmt.Println(i18n.T("tx.done"))
 	return 0

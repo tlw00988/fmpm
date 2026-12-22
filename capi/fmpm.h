@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define FMPM_ABI_VERSION 2U
+#define FMPM_ABI_VERSION 3U
 
 /* Opaque cgo.Handle-backed integer handles. 0 means invalid/null handle. */
 typedef uint64_t fmpm_client_handle_t;
@@ -39,7 +39,6 @@ typedef struct {
     const char *arch;
     const char *description;
     const char *repository;
-    const char *impact;
 } fmpm_pkg_info_t;
 
 /*
@@ -57,22 +56,15 @@ typedef struct {
 /*
  * Versioned read-only system status snapshot.
  * Caller MUST initialize `struct_size = sizeof(fmpm_status_t)`.
- * `offline_plan_json` is borrowed from the client handle and valid until the next
- * fmpm_client_status() call or fmpm_client_free().
  */
 typedef struct {
     size_t      struct_size;
-    int32_t     has_offline_plan;
     int32_t     has_interrupted_journal;
-    int32_t     needs_reboot;
-    const char *offline_plan_json; /* "" when no offline plan is staged */
 } fmpm_status_t;
 
 /* Install flags */
 #define FMPM_INSTALL_OVERWRITE     (1U << 0)
 #define FMPM_INSTALL_MANUAL        (1U << 1)
-#define FMPM_INSTALL_FORCE_ONLINE  (1U << 2)
-#define FMPM_INSTALL_FORCE_OFFLINE (1U << 3)
 
 #ifndef FMPM_BUILDING_CGO
 
@@ -104,14 +96,13 @@ size_t     fmpm_pkg_list_count(fmpm_pkg_list_handle_t list);
 fmpm_err_t fmpm_pkg_list_get(fmpm_pkg_list_handle_t list, size_t index, fmpm_pkg_info_t *out_info);
 void       fmpm_pkg_list_free(fmpm_pkg_list_handle_t list);
 
-/* Transaction & @sre offline update operations */
+/* Transaction operations */
 fmpm_err_t fmpm_client_install_local(
     fmpm_client_handle_t client,
     const char         **paths,
     size_t               path_count,
     uint32_t             flags
 );
-fmpm_err_t fmpm_client_apply_offline(fmpm_client_handle_t client);
 fmpm_err_t fmpm_client_recover(fmpm_client_handle_t client);
 fmpm_err_t fmpm_client_status(fmpm_client_handle_t client, fmpm_status_t *out_status);
 

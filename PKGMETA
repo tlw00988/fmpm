@@ -1,0 +1,44 @@
+# FMPM PKGMETA
+# 依赖本地 ../libsolver 模块，因此 SOURCE 同时获取 fmpm 和 libsolver 两个仓库。
+# libsolver 当前为私有仓库，构建机需要预先配置可访问它的 Git 凭据。
+
+NAME = "fmpm"
+VERSION = "2.0.0"
+ARCH = "x86_64"
+DESCRIPTION = "FlmpLinux transactional package manager with v1 .flp support"
+LICENSE = "GPL-3.0-or-later"
+BUILDER = "tzdtwsj"
+HOMEPAGE = "https://github.com/flmpst/fmpm"
+
+DEPEND = {}
+BREAK = {}
+
+SOURCE = [
+    "git+https://github.com/flmpst/fmpm.git",
+    "git+https://github.com/flmpst/libsolver.git",
+]
+
+PREPARE = [
+    "cd \"$SRC_DIR/fmpm\" && go mod download",
+]
+
+BUILD = [
+    "mkdir -p \"$DIST_DIR/usr/bin\" \"$DIST_DIR/usr/lib/fmpm/triggers\" \"$DIST_DIR/usr/share/doc/fmpm\" \"$DIST_DIR/etc/fmpm/keyrings\" \"$DIST_DIR/var/lib/fmpm/info\" \"$DIST_DIR/var/lib/fmpm/lists\"",
+    "cd \"$SRC_DIR/fmpm\" && CGO_ENABLED=0 go build -trimpath -ldflags=\"-s -w\" -o \"$DIST_DIR/usr/bin/fmpm\" ./cmd/fmpm",
+    "install -m 0644 \"$SRC_DIR/fmpm/triggers/\"*.toml \"$DIST_DIR/usr/lib/fmpm/triggers/\"",
+    "install -m 0644 \"$SRC_DIR/fmpm/README.md\" \"$DIST_DIR/usr/share/doc/fmpm/README.md\"",
+]
+
+SRCDIR = "src"
+DISTDIR = "dist"
+
+PRE_INSTALL = ""
+POST_INSTALL = ""
+PRE_REMOVE = ""
+POST_REMOVE = ""
+PRE_PURGE = ""
+POST_PURGE = ""
+PRE_UPGRADE = ""
+POST_UPGRADE = ""
+
+PREVENT_FILE = []

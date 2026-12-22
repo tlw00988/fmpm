@@ -1,11 +1,10 @@
 package fmpm
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/flmpst/fmpm/internal/config"
@@ -14,7 +13,6 @@ import (
 	"github.com/flmpst/fmpm/internal/solverbridge"
 	"github.com/flmpst/fmpm/internal/tx"
 	"github.com/flmpst/libsolver"
-	"github.com/BurntSushi/toml"
 )
 
 // RepoPackage is the public read-only view of a package in synced repositories.
@@ -24,7 +22,6 @@ type RepoPackage struct {
 	Architecture string `json:"architecture"`
 	Description  string `json:"description"`
 	Repository   string `json:"repository"`
-	Impact       string `json:"impact,omitempty"`
 }
 
 // RepoSummary is the public read-only view of a configured repository.
@@ -33,9 +30,6 @@ type RepoSummary struct {
 	URL      string `json:"url"`
 	Priority int    `json:"priority"`
 }
-
-// OfflinePlan is the public view of a staged @sre offline update plan.
-type OfflinePlan = tx.OfflinePlan
 
 // Client provides a clean, zero-CGO public Go API for sysmanager and other Go services.
 // Callers never touch fmpm.db or internal paths directly.
@@ -72,77 +66,81 @@ func (c *Client) PackageInfo(name string) (*RepoPackage, error) {
 	if name == "" {
 		return nil, fmt.Errorf("fmpm: package name is empty")
 	}
-	var p RepoPackage
-	var metaJSON string
-	err := c.DB.Conn().QueryRow(`
-		SELECT name, version, arch, repo, meta_json
-		FROM repo_packages WHERE name = ? ORDER BY version DESC LIMIT 1
-	`, name).Scan(&p.Name, &p.Version, &p.Architecture, &p.Repository, &metaJSON)
+	loaded, err := repo.LoadAllPackages(c.Cfg)
 	if err != nil {
+		return nil, err
+	}
+	var best *repo.LoadedPackage
+	for i := range loaded {
+		lp := &loaded[i]
+		if lp.Name != name {
+			continue
+		}
+		if best == nil || libsolver.CompareEVR(lp.Version, best.Version) > 0 ||
+			(libsolver.CompareEVR(lp.Version, best.Version) == 0 && lp.Priority > best.Priority) {
+			best = lp
+		}
+	}
+	if best == nil {
 		return nil, fmt.Errorf("fmpm: package %s not found", name)
 	}
-	var meta struct {
-		Description string `json:"description"`
-		Impact      string `json:"impact"`
-	}
-	_ = json.Unmarshal([]byte(metaJSON), &meta)
-	p.Description = meta.Description
-	p.Impact = meta.Impact
-	return &p, nil
+	return &RepoPackage{
+		Name: best.Name, Version: best.Version, Architecture: best.Arch,
+		Description: best.Meta.Description, Repository: best.Repo,
+	}, nil
 }
 
 func (c *Client) SearchPackages(query string) ([]RepoPackage, error) {
 	if query == "" {
 		return []RepoPackage{}, nil
 	}
-	q := "%" + strings.ToLower(query) + "%"
-	rows, err := c.DB.Conn().Query(`
-		SELECT name, version, arch, repo, meta_json
-		FROM repo_packages
-		WHERE lower(name) LIKE ? OR lower(meta_json) LIKE ?
-		ORDER BY name, version DESC LIMIT 50
-	`, q, q)
+	loaded, err := repo.LoadAllPackages(c.Cfg)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
+	q := strings.ToLower(query)
 	var result []RepoPackage
-	for rows.Next() {
-		var p RepoPackage
-		var metaJSON string
-		if err := rows.Scan(&p.Name, &p.Version, &p.Architecture, &p.Repository, &metaJSON); err != nil {
-			continue
+	for _, lp := range loaded {
+		if strings.Contains(strings.ToLower(lp.Name), q) || strings.Contains(strings.ToLower(lp.Meta.Description), q) {
+			result = append(result, RepoPackage{
+				Name: lp.Name, Version: lp.Version, Architecture: lp.Arch,
+				Description: lp.Meta.Description, Repository: lp.Repo,
+			})
 		}
-		var meta struct {
-			Description string `json:"description"`
-			Impact      string `json:"impact"`
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Name != result[j].Name {
+			return result[i].Name < result[j].Name
 		}
-		_ = json.Unmarshal([]byte(metaJSON), &meta)
-		p.Description = meta.Description
-		p.Impact = meta.Impact
-		result = append(result, p)
+		if c := libsolver.CompareEVR(result[i].Version, result[j].Version); c != 0 {
+			return c > 0
+		}
+		return result[i].Repository < result[j].Repository
+	})
+	if len(result) > 50 {
+		result = result[:50]
 	}
 	if result == nil {
 		result = []RepoPackage{}
 	}
-	return result, rows.Err()
+	return result, nil
 }
 
 func (c *Client) ListKnownPackageNames() ([]string, error) {
-	rows, err := c.DB.Conn().Query(`SELECT DISTINCT name FROM repo_packages ORDER BY name`)
+	loaded, err := repo.LoadAllPackages(c.Cfg)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	seen := make(map[string]bool)
 	var names []string
-	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err == nil {
-			names = append(names, n)
+	for _, lp := range loaded {
+		if !seen[lp.Name] {
+			seen[lp.Name] = true
+			names = append(names, lp.Name)
 		}
 	}
-	return names, rows.Err()
+	sort.Strings(names)
+	return names, nil
 }
 
 func (c *Client) RepoList() ([]RepoSummary, error) {
@@ -172,41 +170,70 @@ func (c *Client) RepoAdd(name, url string, priority int) error {
 	if name == "" || url == "" {
 		return fmt.Errorf("fmpm: repo name and url are required")
 	}
-	if priority <= 0 {
-		priority = 50
-	}
-	if err := os.MkdirAll(c.Cfg.ReposDir(), 0755); err != nil {
+	_ = priority // ordering is defined by the position of lines in sources.list
+	lines, err := c.readSourcesLines()
+	if err != nil {
 		return err
 	}
-	rc := config.RepoConfig{
-		Name:     name,
-		Channel:  "rolling",
-		Priority: priority,
-		Enabled:  true,
-		Arches:   c.Cfg.Arches,
-		Mirrors:  []string{url},
-	}
-	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(rc); err != nil {
-		return err
-	}
-	dest := filepath.Join(c.Cfg.ReposDir(), name+".toml")
-	tmp := dest + ".tmp"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, dest)
+	lines = removeSourceLine(lines, name)
+	lines = append(lines, url+" "+name)
+	return c.writeSourcesLines(lines)
 }
 
 func (c *Client) RepoRemove(name string) error {
-	dest := filepath.Join(c.Cfg.ReposDir(), name+".toml")
-	if err := os.Remove(dest); err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("fmpm: repo %s not found", name)
-		}
+	lines, err := c.readSourcesLines()
+	if err != nil {
 		return err
 	}
-	return nil
+	filtered := removeSourceLine(lines, name)
+	if len(filtered) == len(lines) {
+		return fmt.Errorf("fmpm: repo %s not found", name)
+	}
+	return c.writeSourcesLines(filtered)
+}
+
+func (c *Client) readSourcesLines() ([]string, error) {
+	raw, err := os.ReadFile(c.Cfg.SourcesListPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return strings.Split(strings.TrimRight(string(raw), "\n"), "\n"), nil
+}
+
+func (c *Client) writeSourcesLines(lines []string) error {
+	path := c.Cfg.SourcesListPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	content := strings.Join(lines, "\n")
+	if content != "" {
+		content += "\n"
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func removeSourceLine(lines []string, name string) []string {
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			out = append(out, line)
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) >= 2 && fields[1] == name {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
 }
 
 func (c *Client) SyncAllRepos() error {
@@ -215,47 +242,23 @@ func (c *Client) SyncAllRepos() error {
 		return err
 	}
 	for _, rc := range repos {
-		if err := repo.SyncRepo(c.Cfg, c.DB, rc); err != nil {
+		if err := repo.SyncRepo(c.Cfg, rc); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c *Client) InstallLocal(paths []string, opts tx.InstallOptions) (string, []string, error) {
+func (c *Client) InstallLocal(paths []string, opts tx.InstallOptions) ([]string, error) {
 	return c.Engine.InstallLocalArchives(paths, opts)
-}
-
-func (c *Client) ApplyOffline() error {
-	return c.Engine.ApplyOffline()
 }
 
 func (c *Client) Recover() (string, error) {
 	return c.Engine.Recover()
 }
 
-func (c *Client) PendingOfflineUpdate() (*OfflinePlan, error) {
-	raw, err := os.ReadFile(c.Cfg.OfflinePlanPath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var plan OfflinePlan
-	if err := json.Unmarshal(raw, &plan); err != nil {
-		return nil, err
-	}
-	return &plan, nil
-}
-
 func (c *Client) HasInterruptedJournal() bool {
 	_, err := os.Stat(c.Cfg.JournalPath())
-	return err == nil
-}
-
-func (c *Client) NeedsReboot() bool {
-	_, err := os.Stat(filepath.Join(c.Cfg.RootDir, "run", "fmpm", "reboot-required"))
 	return err == nil
 }
 
@@ -264,7 +267,7 @@ type InstalledPackage = db.InstalledPackage
 
 // ListInstalled returns all currently installed packages across all architectures.
 func (c *Client) ListInstalled() ([]InstalledPackage, error) {
-	return c.DB.ListPackages()
+	return c.DB.ListInstalledPackages()
 }
 
 // PlanAction runs the libsolver CDCL SAT solver for a single action ("INSTALL", "UPGRADE", "REMOVE")
