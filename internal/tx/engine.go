@@ -469,10 +469,24 @@ func (e *Engine) stageArchive(archivePath string, info *flp.PackageInfo, txID st
 	}
 }
 
+// deferredHardlink is a hard link whose tar target may be staged later in the
+// same archive. Resolving it after all regular entries are staged also avoids
+// linking to the old version of a file that is being replaced in this
+// transaction.
+type deferredHardlink struct {
+	finalAbs    string
+	finalPath   string
+	stagedPath  string
+	targetAbs   string
+	targetFinal string
+}
+
 // stageRootfsTar stages every rootfs entry from tr next to its final path.
 func (e *Engine) stageRootfsTar(tr *tar.Reader, info *flp.PackageInfo, txID string, oldFiles map[string]db.FileRecord, backupSet map[string]bool) ([]JournalEntry, []string, error) {
 	var entries []JournalEntry
 	var notes []string
+	stagedPaths := make(map[string]string, len(info.Files))
+	var hardlinks []deferredHardlink
 
 	// Build manifest lookup for SHA256 on backup files
 	manifestSHA := make(map[string]string, len(info.Files))
@@ -543,21 +557,26 @@ func (e *Engine) stageRootfsTar(tr *tar.Reader, info *flp.PackageInfo, txID stri
 			if err := writeRegFile(stagedPath, tr, hdr); err != nil {
 				return nil, nil, err
 			}
+			stagedPaths[absLogical] = stagedPath
 		case tar.TypeSymlink:
 			_ = os.Remove(stagedPath)
 			if err := os.Symlink(hdr.Linkname, stagedPath); err != nil {
 				return nil, nil, err
 			}
+			stagedPaths[absLogical] = stagedPath
 		case tar.TypeLink:
 			linkRel := filepath.Clean(flp.NormalizeEntryName(hdr.Linkname))
 			if linkRel == ".." || strings.HasPrefix(linkRel, "../") {
 				return nil, nil, fmt.Errorf("illegal hard link target in archive: %s", hdr.Linkname)
 			}
-			linkTarget := filepath.Join(e.Cfg.RootDir, linkRel)
-			_ = os.Remove(stagedPath)
-			if err := os.Link(linkTarget, stagedPath); err != nil {
-				return nil, nil, err
-			}
+			hardlinks = append(hardlinks, deferredHardlink{
+				finalAbs:    absLogical,
+				finalPath:   finalPath,
+				stagedPath:  stagedPath,
+				targetAbs:   "/" + filepath.ToSlash(linkRel),
+				targetFinal: filepath.Join(e.Cfg.RootDir, linkRel),
+			})
+			continue
 		default:
 			continue
 		}
@@ -566,6 +585,49 @@ func (e *Engine) stageRootfsTar(tr *tar.Reader, info *flp.PackageInfo, txID stri
 			FinalPath:  finalPath,
 			StagedPath: stagedPath,
 		})
+	}
+
+	pending := hardlinks
+	for len(pending) > 0 {
+		pendingTargets := make(map[string]bool, len(pending))
+		for _, h := range pending {
+			pendingTargets[h.finalAbs] = true
+		}
+		var next []deferredHardlink
+		var resolved []deferredHardlink
+		for _, h := range pending {
+			src, ok := stagedPaths[h.targetAbs]
+			if !ok {
+				if pendingTargets[h.targetAbs] {
+					next = append(next, h)
+					continue
+				}
+				if _, err := os.Lstat(h.targetFinal); err == nil {
+					src = h.targetFinal
+					ok = true
+				}
+			}
+			if !ok {
+				next = append(next, h)
+				continue
+			}
+			_ = os.Remove(h.stagedPath)
+			if err := os.Link(src, h.stagedPath); err != nil {
+				return nil, nil, err
+			}
+			stagedPaths[h.finalAbs] = h.stagedPath
+			resolved = append(resolved, h)
+		}
+		for _, h := range resolved {
+			entries = append(entries, JournalEntry{
+				FinalPath:  h.finalPath,
+				StagedPath: h.stagedPath,
+			})
+		}
+		if len(next) == len(pending) {
+			return nil, nil, fmt.Errorf("hard link target not found: %s", pending[0].targetAbs)
+		}
+		pending = next
 	}
 	return entries, notes, nil
 }
